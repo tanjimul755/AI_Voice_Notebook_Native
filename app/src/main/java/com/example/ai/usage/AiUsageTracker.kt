@@ -115,6 +115,7 @@ class AiUsageTracker(context: Context) {
             prefs.edit()
                 .putInt("${pKey}_quota", curQuota + 1)
                 .putInt("${pKey}_period_quota_blocked", curPeriodQuota + 1)
+                .putLong("${pKey}_last_quota_blocked_at", System.currentTimeMillis())
                 .apply()
         } else {
             val curFail = prefs.getInt("${pKey}_failure", 0)
@@ -140,6 +141,8 @@ class AiUsageTracker(context: Context) {
         val successCount = prefs.getInt("${pKey}_success", 0)
         val failureCount = prefs.getInt("${pKey}_failure", 0)
         val quotaBlockedCount = prefs.getInt("${pKey}_period_quota_blocked", prefs.getInt("${pKey}_quota", 0))
+        val lastQuotaBlockedAt = prefs.getLong("${pKey}_last_quota_blocked_at", 0L)
+        val isRateLimitCooldownActive = lastQuotaBlockedAt > 0L && (now - lastQuotaBlockedAt) < RATE_LIMIT_COOLDOWN_MS
 
         val periodRequests = prefs.getLong("${pKey}_period_requests", 0L)
         val periodTokens = prefs.getLong("${pKey}_period_tokens", 0L)
@@ -161,7 +164,7 @@ class AiUsageTracker(context: Context) {
             val limit = profile.quotaConfig.limit
             val remaining = (limit - consumed).coerceAtLeast(0L)
             val progress = (consumed.toFloat() / limit.toFloat()).coerceIn(0f, 1f)
-            val isExhausted = consumed >= limit || quotaBlockedCount > 0
+            val isExhausted = consumed >= limit || isRateLimitCooldownActive
             val resetLabel = when (profile.quotaConfig.resetPeriod) {
                 com.example.ai.model.QuotaResetPeriod.DAILY -> "Resets daily"
                 com.example.ai.model.QuotaResetPeriod.MONTHLY -> "Resets monthly"
@@ -187,8 +190,8 @@ class AiUsageTracker(context: Context) {
             )
         } else {
             // No quota data configured: clearly show unavailable, never invent percentage
-            val isExhausted = quotaBlockedCount > 0
-            val resetLabel = if (isExhausted) "Rate limit hit (429)" else "Quota unavailable"
+            val isExhausted = isRateLimitCooldownActive
+            val resetLabel = if (quotaBlockedCount > 0) "Rate limit hit (429)" else "Quota unavailable"
 
             com.example.ai.model.ProfileQuotaStatus(
                 profileId = profile.id,
@@ -291,6 +294,7 @@ class AiUsageTracker(context: Context) {
             .remove("${pKey}_period_audio_ms")
             .remove("${pKey}_period_quota_blocked")
             .remove("${pKey}_period_failure")
+            .remove("${pKey}_last_quota_blocked_at")
             .remove("${pKey}_period_start")
             .apply()
     }
@@ -324,5 +328,9 @@ class AiUsageTracker(context: Context) {
 
     private fun buildKey(task: AiTask, provider: AiProviderType): String {
         return "${task.id}_${provider.id}"
+    }
+
+    companion object {
+        private const val RATE_LIMIT_COOLDOWN_MS = 60_000L
     }
 }

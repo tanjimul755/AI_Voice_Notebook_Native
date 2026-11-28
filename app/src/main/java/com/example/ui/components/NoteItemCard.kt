@@ -18,7 +18,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.Alarm
+import androidx.compose.material.icons.filled.Archive
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Unarchive
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
@@ -97,6 +99,7 @@ fun NoteItemCard(
     onTogglePlay: () -> Unit,
     onSeek: (Long) -> Unit,
     onToggleStar: () -> Unit,
+    onToggleArchive: () -> Unit = {},
     onEditTitle: () -> Unit,
     onDelete: () -> Unit,
     onTranscribe: () -> Unit = {},
@@ -314,6 +317,24 @@ fun NoteItemCard(
                                 onToggleStar()
                             },
                             modifier = Modifier.testTag("favorite_menu_item_${note.id}")
+                        )
+
+                        // Archive / Unarchive action
+                        DropdownMenuItem(
+                            text = { Text(if (note.isArchived) "Unarchive Note" else "Archive Note") },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = if (note.isArchived) Icons.Default.Unarchive else Icons.Default.Archive,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            },
+                            onClick = {
+                                showMenu = false
+                                onToggleArchive()
+                            },
+                            modifier = Modifier.testTag("archive_menu_item_${note.id}")
                         )
 
                         DropdownMenuItem(

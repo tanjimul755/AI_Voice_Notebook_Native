@@ -10,14 +10,18 @@ import com.example.reminder.ReminderAction
 import com.example.transcription.GeminiTranscriptionFormat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.Dns
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
+import java.net.Inet4Address
+import java.net.InetAddress
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -26,16 +30,33 @@ import java.util.concurrent.TimeUnit
 private const val TAG = "GeminiAiClient"
 const val DEFAULT_GEMINI_MODEL = "gemini-3.5-flash"
 
+private fun createResilientGeminiHttpClient(): OkHttpClient {
+    val ipv4FirstDns = object : Dns {
+        override fun lookup(hostname: String): List<InetAddress> {
+            return try {
+                Dns.SYSTEM.lookup(hostname).sortedBy { if (it is Inet4Address) 0 else 1 }
+            } catch (e: Exception) {
+                Dns.SYSTEM.lookup(hostname)
+            }
+        }
+    }
+    return OkHttpClient.Builder()
+        .dns(ipv4FirstDns)
+        .protocols(listOf(Protocol.HTTP_1_1))
+        .retryOnConnectionFailure(true)
+        .connectTimeout(25, TimeUnit.SECONDS)
+        .readTimeout(90, TimeUnit.SECONDS)
+        .writeTimeout(90, TimeUnit.SECONDS)
+        .callTimeout(120, TimeUnit.SECONDS)
+        .build()
+}
+
 /**
  * Direct client for Google Gemini API supporting multimodal audio transcription,
  * structured reminder interpretation, and transcript formatting.
  */
 class GeminiAiClient(
-    private val httpClient: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(60, TimeUnit.SECONDS)
-        .readTimeout(60, TimeUnit.SECONDS)
-        .writeTimeout(60, TimeUnit.SECONDS)
-        .build(),
+    private val httpClient: OkHttpClient = createResilientGeminiHttpClient(),
     private val usageTracker: AiUsageTracker? = null
 ) {
 
@@ -49,10 +70,7 @@ class GeminiAiClient(
         modelName: String = DEFAULT_GEMINI_MODEL,
         customEndpoint: String = ""
     ): Result<String> = withContext(Dispatchers.IO) {
-        val effectiveModel = when (modelName.trim()) {
-            "gemini-3.8-flash", "gemini-2.5-flash", "" -> DEFAULT_GEMINI_MODEL
-            else -> modelName.trim()
-        }
+        val candidateModels = buildModelCandidates(modelName)
 
         if (apiKey.isBlank()) {
             return@withContext Result.failure(
@@ -79,9 +97,9 @@ class GeminiAiClient(
                 audioFile.name.endsWith(".wav", ignoreCase = true) -> "audio/wav"
                 audioFile.name.endsWith(".mp3", ignoreCase = true) -> "audio/mp3"
                 audioFile.name.endsWith(".aac", ignoreCase = true) -> "audio/aac"
-                audioFile.name.endsWith(".m4a", ignoreCase = true) -> "audio/m4a"
-                audioFile.name.endsWith(".mp4", ignoreCase = true) -> "audio/mp4"
-                else -> "audio/m4a"
+                audioFile.name.endsWith(".ogg", ignoreCase = true) -> "audio/ogg"
+                audioFile.name.endsWith(".flac", ignoreCase = true) -> "audio/flac"
+                else -> "audio/mp4"
             }
 
             val promptText = """
@@ -139,15 +157,13 @@ class GeminiAiClient(
                 put("safetySettings", safetyArray)
             }
 
-            val url = buildUrl(effectiveModel, apiKey, customEndpoint)
-            var responseResult = executeRequest(url, requestJson, AiTask.TRANSCRIPTION)
-
-            // If a non-default model failed (e.g. timeout or 404), fall back to DEFAULT_GEMINI_MODEL
-            if (responseResult.isFailure && effectiveModel != DEFAULT_GEMINI_MODEL) {
-                Log.w(TAG, "Transcription with $effectiveModel failed (${responseResult.exceptionOrNull()?.message}), retrying with $DEFAULT_GEMINI_MODEL")
-                val fallbackUrl = buildUrl(DEFAULT_GEMINI_MODEL, apiKey, customEndpoint)
-                responseResult = executeRequest(fallbackUrl, requestJson, AiTask.TRANSCRIPTION)
-            }
+            val responseResult = executeWithModelFallback(
+                candidateModels = candidateModels,
+                apiKey = apiKey,
+                customEndpoint = customEndpoint,
+                bodyJson = requestJson,
+                task = AiTask.TRANSCRIPTION
+            )
 
             responseResult.fold(
                 onSuccess = { responseJson ->
@@ -242,8 +258,14 @@ class GeminiAiClient(
                 })
             }
 
-            val url = buildUrl(model, apiKey, customEndpoint)
-            val responseResult = executeRequest(url, requestJson, AiTask.REMINDER_INTERPRETATION)
+            val candidateModels = buildModelCandidates(model)
+            val responseResult = executeWithModelFallback(
+                candidateModels = candidateModels,
+                apiKey = apiKey,
+                customEndpoint = customEndpoint,
+                bodyJson = requestJson,
+                task = AiTask.REMINDER_INTERPRETATION
+            )
 
             responseResult.fold(
                 onSuccess = { responseJson ->
@@ -319,8 +341,14 @@ class GeminiAiClient(
                 })
             }
 
-            val url = buildUrl(model, apiKey, customEndpoint)
-            val responseResult = executeRequest(url, requestJson, AiTask.TRANSCRIPT_FORMATTING)
+            val candidateModels = buildModelCandidates(model)
+            val responseResult = executeWithModelFallback(
+                candidateModels = candidateModels,
+                apiKey = apiKey,
+                customEndpoint = customEndpoint,
+                bodyJson = requestJson,
+                task = AiTask.TRANSCRIPT_FORMATTING
+            )
 
             responseResult.fold(
                 onSuccess = { responseJson ->
@@ -388,6 +416,17 @@ class GeminiAiClient(
         }
     }
 
+    private fun buildModelCandidates(requestedModel: String): List<String> {
+        val primary = requestedModel.trim().ifBlank { DEFAULT_GEMINI_MODEL }
+        return listOf(
+            primary,
+            "gemini-2.5-flash",
+            "gemini-3.8-flash",
+            "gemini-3.5-flash-lite",
+            "gemini-2.0-flash"
+        ).distinct()
+    }
+
     private fun buildUrl(model: String, apiKey: String, customEndpoint: String): String {
         val base = if (customEndpoint.isNotBlank()) {
             customEndpoint.trimEnd('/')
@@ -395,6 +434,36 @@ class GeminiAiClient(
             "https://generativelanguage.googleapis.com"
         }
         return "$base/v1beta/models/$model:generateContent?key=$apiKey"
+    }
+
+    private fun executeWithModelFallback(
+        candidateModels: List<String>,
+        apiKey: String,
+        customEndpoint: String,
+        bodyJson: JSONObject,
+        task: AiTask
+    ): Result<JSONObject> {
+        var lastError: Throwable? = null
+        for ((index, model) in candidateModels.withIndex()) {
+            val url = buildUrl(model, apiKey, customEndpoint)
+            val attempt = executeRequest(url, bodyJson, task)
+            if (attempt.isSuccess) return attempt
+
+            val err = attempt.exceptionOrNull()
+            lastError = err
+            val msg = err?.message ?: ""
+
+            // Never retry other models on auth (401/403) or quota (429) — let AiManager switch keys/profiles
+            val isAuthOrQuota = msg.contains("401") || msg.contains("403") || msg.contains("429")
+            if (isAuthOrQuota) {
+                return attempt
+            }
+
+            if (index < candidateModels.lastIndex) {
+                Log.w(TAG, "Model '$model' failed ($msg), trying next Gemini model...")
+            }
+        }
+        return Result.failure(lastError ?: IOException("Gemini API request failed."))
     }
 
     private fun executeRequest(
@@ -411,20 +480,21 @@ class GeminiAiClient(
             .build()
 
         return try {
-            val response = httpClient.newCall(request).execute()
-            val code = response.code
-            val responseBody = response.body?.string() ?: ""
+            httpClient.newCall(request).execute().use { response ->
+                val code = response.code
+                val responseBody = response.body?.string() ?: ""
 
-            if (!response.isSuccessful) {
-                val errorMessage = parseErrorMessage(code, responseBody)
-                val isQuota = code == 429
-                usageTracker?.recordFailure(task, AiProviderType.GEMINI, isQuotaBlocked = isQuota)
-                return Result.failure(IOException(errorMessage))
+                if (!response.isSuccessful) {
+                    val errorMessage = parseErrorMessage(code, responseBody)
+                    val isQuota = code == 429
+                    usageTracker?.recordFailure(task, AiProviderType.GEMINI, isQuotaBlocked = isQuota)
+                    return Result.failure(IOException(errorMessage))
+                }
+
+                val json = JSONObject(responseBody)
+                recordUsageTokens(task, json)
+                Result.success(json)
             }
-
-            val json = JSONObject(responseBody)
-            recordUsageTokens(task, json)
-            Result.success(json)
         } catch (e: java.net.SocketTimeoutException) {
             usageTracker?.recordFailure(task, AiProviderType.GEMINI)
             Result.failure(IOException("Gemini API connection timed out. Please check your network connection."))

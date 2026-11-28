@@ -25,6 +25,7 @@ import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.CloudQueue
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.DeleteForever
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
@@ -34,9 +35,12 @@ import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Security
+import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material.icons.filled.Subtitles
 import androidx.compose.material.icons.filled.Title
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.outlined.FolderOpen
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -78,6 +82,7 @@ import com.example.ai.model.AiProviderType
 import com.example.ai.model.AiTask
 import com.example.ai.model.AiUsageRecord
 import com.example.ai.model.TaskAiConfig
+import com.example.audio.AudioFileManager
 import com.example.data.MicInputMode
 import com.example.data.NotebookSettings
 import com.example.data.TranscriptionMode
@@ -86,7 +91,7 @@ import kotlinx.coroutines.launch
 
 /**
  * Settings dialog for configuring Full AI Mode, flexible API profiles,
- * task-specific routing, quota usage dashboard, and automations.
+ * task-specific routing, quota usage dashboard, memory management, and automations.
  */
 @Composable
 fun SettingsDialog(
@@ -95,6 +100,8 @@ fun SettingsDialog(
     isWhisperModelAvailable: Boolean,
     usageRecords: List<AiUsageRecord> = emptyList(),
     profileQuotaStatuses: List<ProfileQuotaStatus> = emptyList(),
+    totalNotesCount: Int = 0,
+    totalStorageBytes: Long = 0L,
     getMaskedKey: (AiProviderType) -> String = { "Configured" },
     getMaskedProfileKey: (ApiProfile) -> String = { "Configured" },
     onSaveApiKey: (AiProviderType, String) -> Unit = { _, _ -> },
@@ -114,10 +121,14 @@ fun SettingsDialog(
     onReminderDetectionChange: (Boolean) -> Unit,
     onReminderSchedulingChange: (Boolean) -> Unit,
     onDownloadWhisperModel: () -> Unit = {},
+    onSelectStorageFolder: () -> Unit = {},
+    onResetStorageFolder: () -> Unit = {},
+    onDeleteAllNotes: () -> Unit = {},
     onDismiss: () -> Unit
 ) {
     var selectedTaskIndex by remember { mutableIntStateOf(0) }
     var isAdvancedExpanded by remember { mutableStateOf(false) }
+    var showConfirmDeleteAll by remember { mutableStateOf(false) }
     val tasks = listOf(AiTask.TRANSCRIPTION, AiTask.REMINDER_INTERPRETATION, AiTask.TRANSCRIPT_FORMATTING)
 
     Dialog(
@@ -152,7 +163,7 @@ fun SettingsDialog(
                             color = MaterialTheme.colorScheme.onSurface
                         )
                         Text(
-                            text = "AI Providers, Credentials & Automation",
+                            text = "Voice Notebook & Recording Preferences",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -483,32 +494,153 @@ fun SettingsDialog(
                 Spacer(modifier = Modifier.height(16.dp))
 
                 // ==========================================
-                // SECTION 4: QUOTA USAGE DASHBOARD
+                // SECTION 4: MEMORY MANAGEMENT
                 // ==========================================
                 Text(
-                    text = "QUOTA USAGE DASHBOARD",
+                    text = "MEMORY MANAGEMENT",
                     style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
                     color = MaterialTheme.colorScheme.primary
                 )
                 Text(
-                    text = "Monitor consumed and remaining quotas per profile with automatic rate limit failover tracking.",
+                    text = "Choose where voice recordings are stored or clear all saved voice notes at once.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(top = 2.dp, bottom = 8.dp)
+                    modifier = Modifier.padding(top = 2.dp, bottom = 10.dp)
                 )
 
-                QuotaDashboardCard(
-                    statuses = profileQuotaStatuses,
-                    onResetUsage = onResetUsage
-                )
+                OutlinedCard(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("memory_management_card"),
+                    shape = RoundedCornerShape(16.dp)
+                ) {
+                    Column(modifier = Modifier.padding(14.dp)) {
+                        // Storage usage overview
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Storage,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(22.dp)
+                            )
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Voice Notes Storage",
+                                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    text = "$totalNotesCount ${if (totalNotesCount == 1) "note" else "notes"} • ${AudioFileManager.formatFileSize(totalStorageBytes)} used",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.testTag("memory_usage_summary_text")
+                                )
+                            }
+                        }
 
-                Spacer(modifier = Modifier.height(12.dp))
+                        Spacer(modifier = Modifier.height(12.dp))
+                        HorizontalDivider()
+                        Spacer(modifier = Modifier.height(12.dp))
 
-                // Secondary Usage Tracker
-                UsageSummaryCard(
-                    usageRecords = usageRecords,
-                    onResetUsage = onResetUsage
-                )
+                        // Storage folder selection
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.FolderOpen,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.secondary,
+                                modifier = Modifier.size(22.dp)
+                            )
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Storage Folder",
+                                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    text = settings.customStorageFolderName ?: "Default App Storage (Internal)",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.testTag("selected_storage_folder_text")
+                                )
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(8.dp))
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = onSelectStorageFolder,
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("choose_storage_folder_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.FolderOpen,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Select Folder")
+                            }
+
+                            if (!settings.customStorageFolderUri.isNullOrBlank()) {
+                                OutlinedButton(
+                                    onClick = onResetStorageFolder,
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier.testTag("reset_storage_folder_button")
+                                ) {
+                                    Text("Use Default")
+                                }
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(12.dp))
+                        HorizontalDivider()
+                        Spacer(modifier = Modifier.height(12.dp))
+
+                        // Delete All Voice Notes button
+                        Button(
+                            onClick = { showConfirmDeleteAll = true },
+                            enabled = totalNotesCount > 0,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = MaterialTheme.colorScheme.errorContainer,
+                                contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                                disabledContainerColor = MaterialTheme.colorScheme.surfaceVariant,
+                                disabledContentColor = MaterialTheme.colorScheme.onSurfaceVariant
+                            ),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("delete_all_notes_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.DeleteForever,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = if (totalNotesCount > 0) {
+                                    "Delete All Voice Notes ($totalNotesCount)"
+                                } else {
+                                    "No Voice Notes to Delete"
+                                }
+                            )
+                        }
+                    }
+                }
 
                 Spacer(modifier = Modifier.height(18.dp))
                 HorizontalDivider()
@@ -516,7 +648,7 @@ fun SettingsDialog(
 
                 // ==========================================
                 // SECTION 5: ADVANCED & DEVELOPER SETTINGS
-                // (Task-Specific AI Providers & API Profiles)
+                // (AI Providers, Credentials, Automation & Quota Dashboard)
                 // ==========================================
                 Card(
                     modifier = Modifier
@@ -552,7 +684,7 @@ fun SettingsDialog(
                                     color = MaterialTheme.colorScheme.onSurface
                                 )
                                 Text(
-                                    text = if (isAdvancedExpanded) "Tap to collapse provider & profile controls" else "Task-specific AI routing, fallback chains & API profiles",
+                                    text = if (isAdvancedExpanded) "Tap to collapse developer controls" else "AI providers, credentials, task automation & quota usage dashboard",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -573,7 +705,50 @@ fun SettingsDialog(
                                 HorizontalDivider()
                                 Spacer(modifier = Modifier.height(14.dp))
 
-                                // Sub-section A: TASK-SPECIFIC AI PROVIDERS
+                                // Main Advanced Header
+                                Text(
+                                    text = "AI PROVIDERS, CREDENTIALS & AUTOMATION",
+                                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                                Text(
+                                    text = "Configure task-specific cloud AI routing, API key profiles, fallback chains, and quota monitoring.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(top = 2.dp, bottom = 12.dp)
+                                )
+
+                                // Part 1: QUOTA USAGE DASHBOARD
+                                Text(
+                                    text = "QUOTA USAGE DASHBOARD",
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                    color = MaterialTheme.colorScheme.secondary
+                                )
+                                Text(
+                                    text = "Monitor consumed and remaining quotas per profile with automatic rate limit failover tracking.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(top = 2.dp, bottom = 8.dp)
+                                )
+
+                                QuotaDashboardCard(
+                                    statuses = profileQuotaStatuses,
+                                    onResetUsage = onResetUsage
+                                )
+
+                                Spacer(modifier = Modifier.height(12.dp))
+
+                                // Secondary Usage Tracker
+                                UsageSummaryCard(
+                                    usageRecords = usageRecords,
+                                    onResetUsage = onResetUsage
+                                )
+
+                                Spacer(modifier = Modifier.height(18.dp))
+                                HorizontalDivider()
+                                Spacer(modifier = Modifier.height(16.dp))
+
+                                // Part 2: TASK-SPECIFIC AI PROVIDERS
                                 Text(
                                     text = "TASK-SPECIFIC AI PROVIDERS",
                                     style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
@@ -661,6 +836,50 @@ fun SettingsDialog(
                 Spacer(modifier = Modifier.height(20.dp))
             }
         }
+    }
+
+    if (showConfirmDeleteAll) {
+        AlertDialog(
+            onDismissRequest = { showConfirmDeleteAll = false },
+            modifier = Modifier.testTag("confirm_delete_all_dialog"),
+            icon = {
+                Icon(
+                    imageVector = Icons.Default.DeleteForever,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.error
+                )
+            },
+            title = { Text("Delete All Voice Notes?") },
+            text = {
+                Text(
+                    "Are you sure you want to permanently delete all $totalNotesCount voice notes and their audio files? " +
+                    "Any scheduled reminders will also be cancelled. This action cannot be undone."
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showConfirmDeleteAll = false
+                        onDeleteAllNotes()
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError
+                    ),
+                    modifier = Modifier.testTag("confirm_delete_all_button")
+                ) {
+                    Text("Delete All")
+                }
+            },
+            dismissButton = {
+                OutlinedButton(
+                    onClick = { showConfirmDeleteAll = false },
+                    modifier = Modifier.testTag("cancel_delete_all_button")
+                ) {
+                    Text("Cancel")
+                }
+            }
+        )
     }
 }
 

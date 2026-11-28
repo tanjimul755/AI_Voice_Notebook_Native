@@ -15,6 +15,7 @@ data class VoiceNote(
     val previousTranscription: String? = null,
     val tags: String = "",
     val isStarred: Boolean = false,
+    val isArchived: Boolean = false,
     val reminderTimestamp: Long? = null,
     val reminderTask: String? = null,
     val isReminderEnabled: Boolean = false,

@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -99,6 +100,23 @@ fun VoiceNotebookScreen(
         contract = ActivityResultContracts.RequestPermission()
     ) { /* Handled gracefully */ }
 
+    // Launcher for Storage Access Framework (SAF) folder picker (Play Policy compliant)
+    val folderPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { treeUri ->
+        if (treeUri != null) {
+            try {
+                val flags = android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                    android.content.Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                context.contentResolver.takePersistableUriPermission(treeUri, flags)
+            } catch (_: SecurityException) {
+                // Persistable permission may not be offered on custom/OEM document providers
+            }
+            val folderName = com.example.audio.AudioFileManager(context).resolveFolderDisplayName(treeUri)
+            viewModel.setStorageFolder(treeUri.toString(), folderName)
+        }
+    }
+
     LaunchedEffect(Unit) {
         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
             val notifGranted = ContextCompat.checkSelfPermission(
@@ -117,7 +135,8 @@ fun VoiceNotebookScreen(
     ) { isGranted ->
         if (isGranted) {
             hasPermissionDenied = false
-            viewModel.startRecording()
+            viewModel.startPushToTalkRecording()
+            viewModel.lockRecording()
         } else {
             hasPermissionDenied = true
         }
@@ -172,88 +191,100 @@ fun VoiceNotebookScreen(
         }
     }
 
-    Scaffold(
+    Box(
         modifier = modifier
             .fillMaxSize()
-            .testTag("voice_notebook_screen"),
-        snackbarHost = { SnackbarHost(snackbarHostState) },
-        topBar = {
-            TopAppBar(
-                title = {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Surface(
-                            shape = CircleShape,
-                            color = MaterialTheme.colorScheme.primaryContainer,
-                            modifier = Modifier.size(38.dp)
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(
-                                    imageVector = Icons.Default.GraphicEq,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                                    modifier = Modifier.size(22.dp)
+            .testTag("voice_notebook_screen")
+    ) {
+        Scaffold(
+            modifier = Modifier.fillMaxSize(),
+            snackbarHost = {
+                SnackbarHost(
+                    hostState = snackbarHostState,
+                    modifier = Modifier.padding(bottom = 18.dp)
+                )
+            },
+            topBar = {
+                TopAppBar(
+                    title = {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Surface(
+                                shape = CircleShape,
+                                color = MaterialTheme.colorScheme.primaryContainer,
+                                modifier = Modifier.size(38.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = Icons.Default.GraphicEq,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                        modifier = Modifier.size(22.dp)
+                                    )
+                                }
+                            }
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Column {
+                                Text(
+                                    text = when (uiState.selectedTab) {
+                                        BottomTab.NOTES -> "AI Voice Notebook"
+                                        BottomTab.ARCHIVES -> "Archives"
+                                        BottomTab.REMINDERS -> "Reminders"
+                                    },
+                                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
+                                )
+                                val subtitleText = when (uiState.selectedTab) {
+                                    BottomTab.NOTES -> "${uiState.totalNotesCount} ${if (uiState.totalNotesCount == 1) "recording" else "recordings"}"
+                                    BottomTab.ARCHIVES -> "${uiState.archivedNotesCount} ${if (uiState.archivedNotesCount == 1) "archived note" else "archived notes"}"
+                                    BottomTab.REMINDERS -> "${uiState.activeRemindersCount} active ${if (uiState.activeRemindersCount == 1) "reminder" else "reminders"}"
+                                }
+                                Text(
+                                    text = subtitleText,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
                         }
-                        Spacer(modifier = Modifier.width(12.dp))
-                        Column {
-                            Text(
-                                text = "AI Voice Notebook",
-                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
-                            )
-                            Text(
-                                text = "${uiState.notes.size} ${if (uiState.notes.size == 1) "recording" else "recordings"}",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                    actions = {
+                        IconButton(
+                            onClick = {
+                                isSearchExpanded = !isSearchExpanded
+                                if (!isSearchExpanded) {
+                                    viewModel.setSearchQuery("")
+                                }
+                            },
+                            modifier = Modifier.testTag("search_toggle_button")
+                        ) {
+                            Icon(
+                                imageVector = if (isSearchExpanded) Icons.Default.Close else Icons.Default.Search,
+                                contentDescription = if (isSearchExpanded) "Close search" else "Search notes"
                             )
                         }
-                    }
-                },
-                actions = {
-                    IconButton(
-                        onClick = {
-                            isSearchExpanded = !isSearchExpanded
-                            if (!isSearchExpanded) {
-                                viewModel.setSearchQuery("")
-                            }
-                        },
-                        modifier = Modifier.testTag("search_toggle_button")
-                    ) {
-                        Icon(
-                            imageVector = if (isSearchExpanded) Icons.Default.Close else Icons.Default.Search,
-                            contentDescription = if (isSearchExpanded) "Close search" else "Search notes"
-                        )
-                    }
-                    IconButton(
-                        onClick = { viewModel.showSettingsDialog() },
-                        modifier = Modifier.testTag("settings_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Settings,
-                            contentDescription = "Open Settings"
-                        )
-                    }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.surface
+                        IconButton(
+                            onClick = { viewModel.showSettingsDialog() },
+                            modifier = Modifier.testTag("settings_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Settings,
+                                contentDescription = "Open Settings"
+                            )
+                        }
+                    },
+                    colors = TopAppBarDefaults.topAppBarColors(
+                        containerColor = MaterialTheme.colorScheme.surface
+                    )
                 )
-            )
-        },
-        bottomBar = {
-            RecordingBottomBar(
-                recordingStatus = uiState.recordingStatus,
-                micInputMode = uiState.settings.micInputMode,
-                onStartRecording = { handleRecordClick() },
-                onPauseRecording = { viewModel.pauseRecording() },
-                onResumeRecording = { viewModel.resumeRecording() },
-                onStopRecording = { viewModel.stopRecording() },
-                onCancelRecording = { viewModel.cancelRecording() },
-                onPushToTalkStart = { handlePushToTalkStart() },
-                onPushToTalkStop = { duration -> viewModel.stopPushToTalkRecording(duration) },
-                onPushToTalkCancel = { viewModel.cancelPushToTalkRecording() }
-            )
-        }
-    ) { innerPadding ->
+            },
+            bottomBar = {
+                // Reserve exact height of the bottom tab bar so list items and snackbars stay cleanly above it
+                Spacer(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .navigationBarsPadding()
+                        .height(68.dp)
+                )
+            }
+        ) { innerPadding ->
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -335,8 +366,21 @@ fun VoiceNotebookScreen(
 
                         Spacer(modifier = Modifier.height(20.dp))
 
+                        val emptyTitle = when {
+                            uiState.searchQuery.isNotBlank() -> "No Matching Notes"
+                            uiState.selectedTab == BottomTab.ARCHIVES -> "No Archived Notes"
+                            uiState.selectedTab == BottomTab.REMINDERS -> "No Reminders Yet"
+                            else -> "Your Notebook is Empty"
+                        }
+                        val emptySubtitle = when {
+                            uiState.searchQuery.isNotBlank() -> "No voice notes match \"${uiState.searchQuery}\". Try another search term."
+                            uiState.selectedTab == BottomTab.ARCHIVES -> "Archive recordings from any note's menu to keep your main workspace focused."
+                            uiState.selectedTab == BottomTab.REMINDERS -> "Say 'Remind me to...' in a voice note or tap Set Reminder on any note."
+                            else -> "Push & hold the mic button below to record, drag to Discard, Lock, or Pause, and release to save."
+                        }
+
                         Text(
-                            text = if (uiState.searchQuery.isNotBlank()) "No Matching Notes" else "Your Notebook is Empty",
+                            text = emptyTitle,
                             style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
                             color = MaterialTheme.colorScheme.onSurface
                         )
@@ -344,11 +388,7 @@ fun VoiceNotebookScreen(
                         Spacer(modifier = Modifier.height(8.dp))
 
                         Text(
-                            text = if (uiState.searchQuery.isNotBlank()) {
-                                "No voice notes match \"${uiState.searchQuery}\". Try another search term."
-                            } else {
-                                "Tap 'Record Voice Note' below to capture your first thought, lecture, or meeting. Notes are stored permanently on your device."
-                            },
+                            text = emptySubtitle,
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             textAlign = TextAlign.Center,
@@ -363,7 +403,7 @@ fun VoiceNotebookScreen(
                     modifier = Modifier
                         .fillMaxSize()
                         .testTag("notes_lazy_column"),
-                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 28.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     items(
@@ -384,6 +424,7 @@ fun VoiceNotebookScreen(
                             onTogglePlay = { viewModel.togglePlayNote(note) },
                             onSeek = { seekPos -> viewModel.seekPlayback(seekPos) },
                             onToggleStar = { viewModel.toggleStarred(note) },
+                            onToggleArchive = { viewModel.toggleArchived(note) },
                             onEditTitle = { viewModel.promptEditTitle(note) },
                             onDelete = { viewModel.promptDeleteNote(note) },
                             onTranscribe = { viewModel.startTranscribe(note) },
@@ -401,6 +442,30 @@ fun VoiceNotebookScreen(
                 }
             }
         }
+    }
+
+        // Bottom Menu Tab Bar + Protruding Mic Button & Spread-Out Gesture Targets overlaid cleanly at BottomCenter
+        RecordingBottomBar(
+            selectedTab = uiState.selectedTab,
+            isSettingsOpen = uiState.isSettingsDialogVisible,
+            activeRemindersCount = uiState.activeRemindersCount,
+            recordingStatus = uiState.recordingStatus,
+            isRecordingLocked = uiState.isRecordingLocked,
+            micInputMode = uiState.settings.micInputMode,
+            onSelectTab = { viewModel.selectTab(it) },
+            onOpenSettings = { viewModel.showSettingsDialog() },
+            onStartRecording = { handleRecordClick() },
+            onPauseRecording = { viewModel.pauseRecordingWithFeedback() },
+            onResumeRecording = { viewModel.resumeRecordingWithFeedback() },
+            onStopRecording = { viewModel.stopLockedRecording() },
+            onCancelRecording = { viewModel.cancelLockedRecording() },
+            onLockRecording = { viewModel.lockRecording() },
+            onTargetHover = { viewModel.onMicTargetHover() },
+            onPushToTalkStart = { handlePushToTalkStart() },
+            onPushToTalkStop = { duration -> viewModel.stopPushToTalkRecording(duration) },
+            onPushToTalkCancel = { viewModel.cancelPushToTalkRecording() },
+            modifier = Modifier.align(Alignment.BottomCenter)
+        )
     }
 
     // Save Recording Dialog
@@ -494,6 +559,8 @@ fun VoiceNotebookScreen(
             isWhisperModelAvailable = uiState.modelStatus?.isAvailable == true,
             usageRecords = uiState.usageRecords,
             profileQuotaStatuses = uiState.profileQuotaStatuses,
+            totalNotesCount = uiState.allNotesCount,
+            totalStorageBytes = uiState.totalStorageBytes,
             getMaskedKey = { viewModel.getMaskedKey(it) },
             getMaskedProfileKey = { viewModel.getMaskedProfileKey(it) },
             onSaveApiKey = { provider, key -> viewModel.saveApiKey(provider, key) },
@@ -513,6 +580,9 @@ fun VoiceNotebookScreen(
             onReminderDetectionChange = { viewModel.setAutoReminderDetection(it) },
             onReminderSchedulingChange = { viewModel.setAutoReminderScheduling(it) },
             onDownloadWhisperModel = { viewModel.downloadWhisperModel() },
+            onSelectStorageFolder = { folderPickerLauncher.launch(null) },
+            onResetStorageFolder = { viewModel.setStorageFolder(null, null) },
+            onDeleteAllNotes = { viewModel.deleteAllVoiceNotes() },
             onDismiss = { viewModel.dismissSettingsDialog() }
         )
     }

@@ -427,5 +427,135 @@ class MultiProviderAiTest {
         // 3rd is second in fallback list (prof_b)
         assertEquals("prof_b", resolved[2].id)
     }
+
+    @Test
+    fun aiManager_missingKeyOnUnconfiguredFallbackNeverMasksPrimaryError() = runBlocking {
+        val dummyFile = File(context.cacheDir, "sample_err.m4a").apply { writeText("audio content") }
+
+        // Local HTTP server returning 504/timeout or 401 so Gemini fails with a real error
+        val server = java.net.ServerSocket(0)
+        val serverThread = Thread {
+            try {
+                while (!server.isClosed) {
+                    val socket = server.accept()
+                    val body = """{"error":{"message":"Invalid Gemini key"}}"""
+                    val response = "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: ${body.length}\r\n\r\n$body"
+                    socket.getOutputStream().write(response.toByteArray())
+                    socket.getOutputStream().flush()
+                    socket.close()
+                }
+            } catch (_: Exception) {}
+        }
+        serverThread.start()
+
+        try {
+            val geminiProfile = com.example.ai.model.ApiProfile(
+                id = "default_gemini",
+                name = "Google Gemini Primary",
+                provider = AiProviderType.GEMINI,
+                model = "gemini-3.5-flash",
+                customEndpoint = "http://127.0.0.1:${server.localPort}"
+            )
+            val openAiNoKeyProfile = com.example.ai.model.ApiProfile(
+                id = "default_openai",
+                name = "OpenAI / Compatible",
+                provider = AiProviderType.OPENAI_COMPATIBLE,
+                model = "gpt-4o-mini"
+            )
+            keyStorage.saveProfileKey("default_gemini", "test-gemini-key")
+
+            val taskConfig = TaskAiConfig(
+                task = AiTask.TRANSCRIPTION,
+                enabled = true,
+                provider = AiProviderType.GEMINI,
+                preferredProfileId = "default_gemini",
+                fallbackProfileIds = listOf("default_openai")
+            )
+
+            val result = aiManager.transcribeAudio(
+                audioFile = dummyFile,
+                format = GeminiTranscriptionFormat.AUTO,
+                config = taskConfig,
+                isFullAiMode = true,
+                isExplicitUserAction = true,
+                profiles = listOf(geminiProfile, openAiNoKeyProfile)
+            )
+
+            assertTrue(result.isFailure)
+            val errMsg = result.exceptionOrNull()?.message ?: ""
+            assertFalse("Unconfigured OpenAI fallback must not mask Gemini error: $errMsg", errMsg.contains("Missing API key for OpenAI"))
+            assertTrue("Expected Gemini authentication error, got: $errMsg", errMsg.contains("Authentication failed (401)"))
+        } finally {
+            server.close()
+        }
+    }
+
+    @Test
+    fun geminiAiClient_usesMp4MimeTypeAndFallsBackAcrossModelsOn404() = runBlocking {
+        val dummyFile = File(context.cacheDir, "clip.m4a").apply { writeText("audio bytes") }
+        val requestedPaths = mutableListOf<String>()
+        val requestBodies = mutableListOf<String>()
+
+        val server = java.net.ServerSocket(0)
+        val serverThread = Thread {
+            try {
+                while (!server.isClosed) {
+                    val socket = server.accept()
+                    val reader = socket.getInputStream().bufferedReader()
+                    val requestLine = reader.readLine() ?: continue
+                    val path = requestLine.split(" ").getOrElse(1) { "" }
+                    requestedPaths.add(path)
+
+                    var contentLength = 0
+                    while (true) {
+                        val header = reader.readLine() ?: break
+                        if (header.isEmpty()) break
+                        if (header.startsWith("Content-Length:", ignoreCase = true)) {
+                            contentLength = header.substringAfter(":").trim().toIntOrNull() ?: 0
+                        }
+                    }
+                    val buf = CharArray(contentLength)
+                    var read = 0
+                    while (read < contentLength) {
+                        val r = reader.read(buf, read, contentLength - read)
+                        if (r == -1) break
+                        read += r
+                    }
+                    requestBodies.add(String(buf, 0, read))
+
+                    val response = if (path.contains("gemini-3.5-flash")) {
+                        val body = """{"error":{"message":"Model not found"}}"""
+                        "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: ${body.length}\r\n\r\n$body"
+                    } else {
+                        val body = """{"candidates":[{"content":{"parts":[{"text":"Transcribed cleanly"}]}}]}"""
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.length}\r\n\r\n$body"
+                    }
+                    socket.getOutputStream().write(response.toByteArray())
+                    socket.getOutputStream().flush()
+                    socket.close()
+                }
+            } catch (_: Exception) {}
+        }
+        serverThread.start()
+
+        try {
+            val client = com.example.ai.provider.GeminiAiClient(usageTracker = usageTracker)
+            val result = client.transcribeAudio(
+                audioFile = dummyFile,
+                format = GeminiTranscriptionFormat.AUTO,
+                apiKey = "dummy-key",
+                modelName = "gemini-3.5-flash",
+                customEndpoint = "http://127.0.0.1:${server.localPort}"
+            )
+
+            assertTrue("Expected fallback model to succeed: ${result.exceptionOrNull()}", result.isSuccess)
+            assertEquals("Transcribed cleanly", result.getOrNull())
+            assertTrue("Expected audio/mp4 MIME type in payload", requestBodies.first().contains("\"mimeType\":\"audio/mp4\""))
+            assertTrue("Should have tried gemini-3.5-flash first", requestedPaths[0].contains("gemini-3.5-flash"))
+            assertTrue("Should have fallen back to gemini-2.5-flash", requestedPaths[1].contains("gemini-2.5-flash"))
+        } finally {
+            server.close()
+        }
+    }
 }
 

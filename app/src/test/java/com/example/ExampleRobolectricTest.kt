@@ -998,10 +998,15 @@ class ExampleRobolectricTest {
     @Test
     fun soundEffectsManager_executesAllChimesGracefully() {
         val soundManager = com.example.audio.SoundEffectsManager(context)
-        // Ensure synthesized PCM playback for start, stop, and cancel execute without crashing
+        // Ensure synthesized PCM playback for all sound cues executes without crashing
         soundManager.playStartSound()
         soundManager.playStopSound()
         soundManager.playCancelSound()
+        soundManager.playLockSound()
+        soundManager.playPauseSound()
+        soundManager.playResumeSound()
+        soundManager.playHoverTick()
+        soundManager.playTabSelectSound()
     }
 
     @Test
@@ -1043,7 +1048,8 @@ class ExampleRobolectricTest {
             repository = repository,
             audioRecorder = mockRecorder,
             audioPlayer = mockPlayer,
-            audioFileManager = audioFileManager
+            audioFileManager = audioFileManager,
+            startSoundIsolationDelayMs = 0L
         )
 
         val collectJob = launch(kotlinx.coroutines.Dispatchers.Unconfined) {
@@ -1101,7 +1107,8 @@ class ExampleRobolectricTest {
             repository = repository,
             audioRecorder = mockRecorder,
             audioPlayer = mockPlayer,
-            audioFileManager = audioFileManager
+            audioFileManager = audioFileManager,
+            startSoundIsolationDelayMs = 0L
         )
 
         val collectJob = launch(kotlinx.coroutines.Dispatchers.Unconfined) {
@@ -1187,6 +1194,387 @@ class ExampleRobolectricTest {
         assertEquals("First Draft Transcription", reverted?.transcription)
         assertEquals("Second Polished Draft", reverted?.previousTranscription)
         assertEquals("Transcription reverted to previous version", viewModel.currentInfoMessage)
+    }
+
+    @Test
+    fun bottomTabs_and_archiving_filtersNotesCorrectly() = runBlocking<Unit> {
+        val app = ApplicationProvider.getApplicationContext<android.app.Application>()
+        val mockRecorder = object : com.example.audio.AudioRecorder {
+            override val isRecording: Boolean get() = false
+            override val isPaused: Boolean get() = false
+            override fun start(outputFile: File): Result<Unit> = Result.success(Unit)
+            override fun pause(): Result<Unit> = Result.success(Unit)
+            override fun resume(): Result<Unit> = Result.success(Unit)
+            override fun stop(): Result<File> = Result.success(File(context.cacheDir, "test.m4a"))
+            override fun cancel() {}
+            override fun getMaxAmplitude(): Int = 0
+        }
+        val mockPlayer = object : com.example.audio.AudioPlayer {
+            override val isPlaying: Boolean get() = false
+            override val currentPosition: Int get() = 0
+            override val duration: Int get() = 0
+            override fun play(file: File, onCompletion: () -> Unit, onError: (String) -> Unit): Result<Unit> = Result.success(Unit)
+            override fun pause() {}
+            override fun resume() {}
+            override fun stop() {}
+            override fun seekTo(positionMs: Int) {}
+            override fun release() {}
+        }
+
+        val viewModel = com.example.ui.VoiceNoteViewModel(
+            application = app,
+            repository = repository,
+            audioRecorder = mockRecorder,
+            audioPlayer = mockPlayer,
+            audioFileManager = audioFileManager
+        )
+
+        val collectJob = launch(kotlinx.coroutines.Dispatchers.Unconfined) {
+            viewModel.uiState.collect {}
+        }
+
+        val f1 = File(context.filesDir, "tab_note_1.m4a").apply { writeText("1") }
+        val f2 = File(context.filesDir, "tab_note_2.m4a").apply { writeText("2") }
+
+        val noteActive = repository.saveNote(title = "Regular Note", file = f1, durationMs = 2000L)
+        val noteWithReminder = repository.saveNote(title = "Medicine Reminder", file = f2, durationMs = 2000L)
+        repository.updateReminderDetails(
+            id = noteWithReminder.id,
+            timestamp = System.currentTimeMillis() + 60_000L,
+            task = "Take medicine",
+            isEnabled = true,
+            status = "SCHEDULED"
+        )
+
+        // Archive the first note
+        viewModel.toggleArchived(noteActive)
+        for (i in 1..20) {
+            org.robolectric.shadows.ShadowLooper.idleMainLooper()
+            if (viewModel.uiState.value.archivedNotesCount == 1) break
+            Thread.sleep(15)
+        }
+
+        // Default NOTES tab shows only unarchived note
+        assertEquals(com.example.ui.BottomTab.NOTES, viewModel.uiState.value.selectedTab)
+        assertEquals(1, viewModel.uiState.value.notes.size)
+        assertEquals("Medicine Reminder", viewModel.uiState.value.notes.first().title)
+
+        // Switch to ARCHIVES tab
+        viewModel.selectTab(com.example.ui.BottomTab.ARCHIVES)
+        for (i in 1..20) {
+            org.robolectric.shadows.ShadowLooper.idleMainLooper()
+            if (viewModel.uiState.value.selectedTab == com.example.ui.BottomTab.ARCHIVES && viewModel.uiState.value.notes.size == 1) break
+            Thread.sleep(15)
+        }
+        assertEquals(1, viewModel.uiState.value.notes.size)
+        assertEquals("Regular Note", viewModel.uiState.value.notes.first().title)
+
+        // Switch to REMINDERS tab
+        viewModel.selectTab(com.example.ui.BottomTab.REMINDERS)
+        for (i in 1..20) {
+            org.robolectric.shadows.ShadowLooper.idleMainLooper()
+            if (viewModel.uiState.value.selectedTab == com.example.ui.BottomTab.REMINDERS) break
+            Thread.sleep(15)
+        }
+        assertEquals(1, viewModel.uiState.value.notes.size)
+        assertEquals("Medicine Reminder", viewModel.uiState.value.notes.first().title)
+        assertEquals(1, viewModel.uiState.value.activeRemindersCount)
+
+        collectJob.cancel()
+    }
+
+    @Test
+    fun spreadActions_lockPauseResumeAndDiscard_updateStateCleanly() = runBlocking<Unit> {
+        val app = ApplicationProvider.getApplicationContext<android.app.Application>()
+        val tempAudio = File(context.cacheDir, "spread_test.m4a").apply { writeText("recorded") }
+        val mockRecorder = object : com.example.audio.AudioRecorder {
+            var recording = false
+            var paused = false
+            override val isRecording: Boolean get() = recording
+            override val isPaused: Boolean get() = paused
+            override fun start(outputFile: File): Result<Unit> {
+                recording = true
+                paused = false
+                return Result.success(Unit)
+            }
+            override fun pause(): Result<Unit> {
+                paused = true
+                return Result.success(Unit)
+            }
+            override fun resume(): Result<Unit> {
+                paused = false
+                return Result.success(Unit)
+            }
+            override fun stop(): Result<File> {
+                recording = false
+                paused = false
+                return Result.success(tempAudio)
+            }
+            override fun cancel() {
+                recording = false
+                paused = false
+            }
+            override fun getMaxAmplitude(): Int = 1200
+        }
+        val mockPlayer = object : com.example.audio.AudioPlayer {
+            override val isPlaying: Boolean get() = false
+            override val currentPosition: Int get() = 0
+            override val duration: Int get() = 0
+            override fun play(file: File, onCompletion: () -> Unit, onError: (String) -> Unit): Result<Unit> = Result.success(Unit)
+            override fun pause() {}
+            override fun resume() {}
+            override fun stop() {}
+            override fun seekTo(positionMs: Int) {}
+            override fun release() {}
+        }
+
+        val viewModel = com.example.ui.VoiceNoteViewModel(
+            application = app,
+            repository = repository,
+            audioRecorder = mockRecorder,
+            audioPlayer = mockPlayer,
+            audioFileManager = audioFileManager,
+            startSoundIsolationDelayMs = 0L
+        )
+
+        val collectJob = launch(kotlinx.coroutines.Dispatchers.Unconfined) {
+            viewModel.uiState.collect {}
+        }
+
+        suspend fun awaitState(predicate: (com.example.ui.NotebookUiState) -> Boolean) {
+            for (i in 1..50) {
+                org.robolectric.shadows.ShadowLooper.idleMainLooper()
+                if (predicate(viewModel.uiState.value)) return
+                kotlinx.coroutines.delay(20)
+            }
+        }
+
+        // Wait for initial Room Flow emission so combine starts emitting
+        awaitState { !it.isLoading }
+
+        // 1. Start recording via push -> Lock recording via spread action
+        viewModel.startPushToTalkRecording()
+        assertTrue(mockRecorder.recording)
+        viewModel.lockRecording()
+        awaitState { it.isRecordingLocked }
+        assertTrue(viewModel.uiState.value.isRecordingLocked)
+
+        // 2. Drag/tap Pause -> Paused state while remaining locked
+        viewModel.pauseRecordingWithFeedback()
+        awaitState { it.recordingStatus is com.example.ui.RecordingStatus.Paused }
+        assertTrue(mockRecorder.paused)
+        assertTrue(viewModel.uiState.value.recordingStatus is com.example.ui.RecordingStatus.Paused)
+
+        // 3. Resume recording
+        viewModel.resumeRecordingWithFeedback()
+        awaitState { it.recordingStatus is com.example.ui.RecordingStatus.Recording }
+        assertFalse(mockRecorder.paused)
+        assertTrue(viewModel.uiState.value.recordingStatus is com.example.ui.RecordingStatus.Recording)
+
+        // 4. Discard locked recording
+        viewModel.cancelLockedRecording()
+        awaitState { !it.isRecordingLocked && it.recordingStatus is com.example.ui.RecordingStatus.Idle }
+        assertFalse(mockRecorder.recording)
+        assertFalse(viewModel.uiState.value.isRecordingLocked)
+        assertEquals("Recording discarded.", viewModel.currentInfoMessage)
+
+        collectJob.cancel()
+    }
+
+    @Test
+    fun bundledWhatsAppStartSoundResourceExistsAndPlaysGracefully() {
+        val rawResId = R.raw.whatsapp_voice_note_start
+        assertTrue(rawResId != 0)
+        context.resources.openRawResource(rawResId).use { stream ->
+            val bytes = stream.readBytes()
+            assertTrue(bytes.size > 1000)
+        }
+        val soundEffects = com.example.audio.SoundEffectsManager(context)
+        soundEffects.playStartSound()
+    }
+
+    @Test
+    fun customStorageFolder_persistsSelectionAndRoutesOutputFiles() = runBlocking<Unit> {
+        val customDir = File(context.cacheDir, "custom_voice_notes_folder").apply {
+            deleteRecursively()
+            mkdirs()
+        }
+        val prefs = com.example.data.NotebookPreferences(context)
+        prefs.setStorageFolder(customDir.absolutePath, "My Recordings")
+
+        val fm = AudioFileManager(context)
+        fm.setCustomStorageFolder(prefs.settings.value.customStorageFolderUri)
+
+        val outFile = fm.createOutputFile()
+        assertEquals(customDir.absolutePath, outFile.parentFile?.absolutePath)
+        outFile.writeText("audio-data")
+
+        val reloaded = com.example.data.NotebookPreferences(context)
+        assertEquals(customDir.absolutePath, reloaded.settings.value.customStorageFolderUri)
+        assertEquals("My Recordings", reloaded.settings.value.customStorageFolderName)
+
+        // Reset back to default
+        prefs.setStorageFolder(null, null)
+        fm.setCustomStorageFolder(null)
+        val defaultOut = fm.createOutputFile()
+        assertEquals("voice_notes", defaultOut.parentFile?.name)
+        assertNull(prefs.settings.value.customStorageFolderUri)
+    }
+
+    @Test
+    fun memoryManagement_deleteAllVoiceNotes_clearsDbFilesAndStats() = runBlocking<Unit> {
+        val app = ApplicationProvider.getApplicationContext<android.app.Application>()
+        val mockRecorder = object : com.example.audio.AudioRecorder {
+            override val isRecording: Boolean get() = false
+            override val isPaused: Boolean get() = false
+            override fun start(outputFile: File) = Result.success(Unit)
+            override fun pause() = Result.success(Unit)
+            override fun resume() = Result.success(Unit)
+            override fun stop() = Result.failure<File>(IllegalStateException())
+            override fun cancel() {}
+            override fun getMaxAmplitude(): Int = 0
+        }
+        val mockPlayer = object : com.example.audio.AudioPlayer {
+            override val isPlaying: Boolean get() = false
+            override val currentPosition: Int get() = 0
+            override val duration: Int get() = 0
+            override fun play(file: File, onCompletion: () -> Unit, onError: (String) -> Unit) = Result.success(Unit)
+            override fun pause() {}
+            override fun resume() {}
+            override fun stop() {}
+            override fun seekTo(positionMs: Int) {}
+            override fun release() {}
+        }
+
+        val viewModel = com.example.ui.VoiceNoteViewModel(
+            application = app,
+            repository = repository,
+            audioRecorder = mockRecorder,
+            audioPlayer = mockPlayer,
+            audioFileManager = audioFileManager
+        )
+
+        val collectJob = launch(kotlinx.coroutines.Dispatchers.Unconfined) {
+            viewModel.uiState.collect {}
+        }
+
+        val f1 = audioFileManager.createOutputFile().apply { writeText("note_one_bytes") }
+        val f2 = audioFileManager.createOutputFile().apply { writeText("note_two_more_bytes") }
+        repository.saveNote(title = "First Note", file = f1, durationMs = 2000L)
+        repository.saveNote(title = "Archived Note", file = f2, durationMs = 3000L).also {
+            repository.toggleArchived(it.id)
+        }
+
+        suspend fun awaitCondition(predicate: (com.example.ui.NotebookUiState) -> Boolean) {
+            for (i in 1..50) {
+                org.robolectric.shadows.ShadowLooper.idleMainLooper()
+                if (predicate(viewModel.uiState.value)) return
+                kotlinx.coroutines.delay(20)
+            }
+        }
+
+        awaitCondition { !it.isLoading && it.allNotesCount == 2 }
+        assertEquals(2, viewModel.uiState.value.allNotesCount)
+        assertTrue(viewModel.uiState.value.totalStorageBytes > 0L)
+
+        // Execute deleteAllVoiceNotes
+        viewModel.deleteAllVoiceNotes()
+        awaitCondition { it.allNotesCount == 0 }
+
+        assertEquals(0, viewModel.uiState.value.allNotesCount)
+        assertEquals(0L, viewModel.uiState.value.totalStorageBytes)
+        assertFalse(f1.exists())
+        assertFalse(f2.exists())
+        assertEquals(0, repository.getAllNotesSnapshot().size)
+
+        collectJob.cancel()
+    }
+
+    @Test
+    fun pushToTalk_isolatesStartSoundAndVibrationBeforeOpeningMicrophone() = runBlocking<Unit> {
+        val app = ApplicationProvider.getApplicationContext<android.app.Application>()
+        var micStartCount = 0
+        val mockRecorder = object : com.example.audio.AudioRecorder {
+            var recording = false
+            override val isRecording: Boolean get() = recording
+            override val isPaused: Boolean get() = false
+            override fun start(outputFile: File): Result<Unit> {
+                micStartCount++
+                recording = true
+                return Result.success(Unit)
+            }
+            override fun pause(): Result<Unit> = Result.success(Unit)
+            override fun resume(): Result<Unit> = Result.success(Unit)
+            override fun stop(): Result<File> {
+                recording = false
+                return Result.success(File(context.cacheDir, "isolated.m4a").apply { writeText("audio") })
+            }
+            override fun cancel() {
+                recording = false
+            }
+            override fun getMaxAmplitude(): Int = 0
+        }
+        val mockPlayer = object : com.example.audio.AudioPlayer {
+            override val isPlaying: Boolean get() = false
+            override val currentPosition: Int get() = 0
+            override val duration: Int get() = 0
+            override fun play(file: File, onCompletion: () -> Unit, onError: (String) -> Unit) = Result.success(Unit)
+            override fun pause() {}
+            override fun resume() {}
+            override fun stop() {}
+            override fun seekTo(positionMs: Int) {}
+            override fun release() {}
+        }
+
+        val viewModel = com.example.ui.VoiceNoteViewModel(
+            application = app,
+            repository = repository,
+            audioRecorder = mockRecorder,
+            audioPlayer = mockPlayer,
+            audioFileManager = audioFileManager
+        )
+
+        val collectJob = launch(kotlinx.coroutines.Dispatchers.Unconfined) {
+            viewModel.uiState.collect {}
+        }
+
+        // Push button: UI shows Recording immediately, but microphone stays closed during start sound/vibration window
+        viewModel.startPushToTalkRecording()
+        assertTrue(viewModel.uiState.value.recordingStatus is com.example.ui.RecordingStatus.Recording)
+        assertFalse("Microphone must not open immediately during start sound & haptic", mockRecorder.recording)
+        assertEquals(0, micStartCount)
+
+        // If released early (< 420ms), mic never opens and note is discarded cleanly
+        viewModel.stopPushToTalkRecording(holdDurationMs = 150L)
+        kotlinx.coroutines.delay(500L)
+        assertFalse(mockRecorder.recording)
+        assertEquals(0, micStartCount)
+        assertEquals("Hold the button to record, release to save.", viewModel.currentInfoMessage)
+
+        // Full hold: mic opens automatically after start sound & vibration finish
+        viewModel.clearInfoMessage()
+        viewModel.startPushToTalkRecording()
+        assertFalse("Mic still isolated at t=0", mockRecorder.recording)
+        for (i in 1..40) {
+            org.robolectric.shadows.ShadowLooper.idleMainLooper()
+            if (mockRecorder.recording) break
+            kotlinx.coroutines.delay(25)
+        }
+        assertTrue("Microphone should open once start sound/vibration completes", mockRecorder.recording)
+        assertEquals(1, micStartCount)
+
+        viewModel.cancelPushToTalkRecording()
+        collectJob.cancel()
+    }
+
+    @Test
+    fun appMotionDurationScale_ignoresZeroSystemAnimatorScale() {
+        android.provider.Settings.Global.putFloat(
+            context.contentResolver,
+            android.provider.Settings.Global.ANIMATOR_DURATION_SCALE,
+            0f
+        )
+        assertEquals(1.0f, AppMotionDurationScale.scaleFactor, 0.001f)
     }
 }
 

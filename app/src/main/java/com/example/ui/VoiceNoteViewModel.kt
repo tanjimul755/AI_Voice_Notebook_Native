@@ -57,6 +57,12 @@ sealed interface RecordingStatus {
     data class Paused(val durationMs: Long) : RecordingStatus
 }
 
+enum class BottomTab(val label: String) {
+    NOTES("Notes"),
+    ARCHIVES("Archives"),
+    REMINDERS("Reminders")
+}
+
 data class PlaybackState(
     val currentNoteId: Long? = null,
     val isPlaying: Boolean = false,
@@ -93,7 +99,14 @@ data class NotebookUiState(
     val fullAiMode: Boolean = true,
     val usageRecords: List<AiUsageRecord> = emptyList(),
     val profileQuotaStatuses: List<ProfileQuotaStatus> = emptyList(),
-    val activeFormatDialogNote: VoiceNote? = null
+    val activeFormatDialogNote: VoiceNote? = null,
+    val selectedTab: BottomTab = BottomTab.NOTES,
+    val isRecordingLocked: Boolean = false,
+    val totalNotesCount: Int = 0,
+    val archivedNotesCount: Int = 0,
+    val activeRemindersCount: Int = 0,
+    val allNotesCount: Int = 0,
+    val totalStorageBytes: Long = 0L
 )
 
 private data class DialogsAndMessages(
@@ -116,7 +129,9 @@ private data class DialogsAndMessages(
     val isSettingsDialogVisible: Boolean = false,
     val newlyCreatedNoteId: Long? = null,
     val settings: NotebookSettings = NotebookSettings(),
-    val activeFormatDialogNote: VoiceNote? = null
+    val activeFormatDialogNote: VoiceNote? = null,
+    val selectedTab: BottomTab = BottomTab.NOTES,
+    val isRecordingLocked: Boolean = false
 )
 
 class VoiceNoteViewModel(
@@ -130,7 +145,8 @@ class VoiceNoteViewModel(
     private val notebookPreferences: NotebookPreferences = NotebookPreferences(application),
     private val reminderManager: ReminderManager = ReminderManager(application),
     val aiManager: AiManager = AiManager(application),
-    val soundEffectsManager: SoundEffectsManager = SoundEffectsManager(application)
+    val soundEffectsManager: SoundEffectsManager = SoundEffectsManager(application),
+    private val startSoundIsolationDelayMs: Long = DEFAULT_START_SOUND_ISOLATION_DELAY_MS
 ) : AndroidViewModel(application) {
 
     private val _searchQuery = MutableStateFlow("")
@@ -139,6 +155,9 @@ class VoiceNoteViewModel(
     private val _dialogsAndMessages = MutableStateFlow(DialogsAndMessages(settings = notebookPreferences.settings.value))
 
     private var recordingTimerJob: Job? = null
+    private var pendingStartRecordingJob: Job? = null
+    private var pendingPauseAfterStart: Boolean = false
+    private var pendingStopAfterStart: Boolean = false
     private var recordingElapsedMs: Long = 0L
     private var lastResumeTimestamp: Long = 0L
 
@@ -148,8 +167,10 @@ class VoiceNoteViewModel(
     private var preferredLanguage: String = "auto"
 
     init {
+        audioFileManager.setCustomStorageFolder(notebookPreferences.settings.value.customStorageFolderUri)
         viewModelScope.launch {
             notebookPreferences.settings.collect { newSettings ->
+                audioFileManager.setCustomStorageFolder(newSettings.customStorageFolderUri)
                 _dialogsAndMessages.value = _dialogsAndMessages.value.copy(settings = newSettings)
             }
         }
@@ -163,7 +184,7 @@ class VoiceNoteViewModel(
         _playbackState,
         _dialogsAndMessages
     ) { allNotes, query, recStatus, playState, dm ->
-        val filteredNotes = if (query.isBlank()) {
+        val searchFiltered = if (query.isBlank()) {
             allNotes
         } else {
             allNotes.filter {
@@ -173,8 +194,27 @@ class VoiceNoteViewModel(
             }
         }
 
+        val tabFilteredNotes = when (dm.selectedTab) {
+            BottomTab.NOTES -> searchFiltered.filter { !it.isArchived }
+            BottomTab.ARCHIVES -> searchFiltered.filter { it.isArchived }
+            BottomTab.REMINDERS -> searchFiltered.filter {
+                it.reminderTimestamp != null || !it.reminderTask.isNullOrBlank() || it.reminderStatus != "NONE"
+            }.sortedWith(
+                compareBy<VoiceNote> { it.reminderStatus == "COMPLETED" || it.reminderStatus == "CANCELLED" }
+                    .thenBy { it.reminderTimestamp ?: Long.MAX_VALUE }
+            )
+        }
+
+        val totalNotesCount = allNotes.count { !it.isArchived }
+        val archivedNotesCount = allNotes.count { it.isArchived }
+        val activeRemindersCount = allNotes.count {
+            it.isReminderEnabled && it.reminderStatus != "COMPLETED" && it.reminderStatus != "CANCELLED"
+        }
+        val allNotesCount = allNotes.size
+        val totalStorageBytes = allNotes.sumOf { it.fileSizeBytes.coerceAtLeast(0L) }
+
         NotebookUiState(
-            notes = filteredNotes,
+            notes = tabFilteredNotes,
             isLoading = false,
             searchQuery = query,
             recordingStatus = recStatus,
@@ -202,7 +242,14 @@ class VoiceNoteViewModel(
             fullAiMode = dm.settings.fullAiMode,
             usageRecords = aiManager.usageTracker.getAllUsage(),
             profileQuotaStatuses = dm.settings.apiProfiles.map { aiManager.usageTracker.getProfileQuotaStatus(it) },
-            activeFormatDialogNote = dm.activeFormatDialogNote
+            activeFormatDialogNote = dm.activeFormatDialogNote,
+            selectedTab = dm.selectedTab,
+            isRecordingLocked = dm.isRecordingLocked,
+            totalNotesCount = totalNotesCount,
+            archivedNotesCount = archivedNotesCount,
+            activeRemindersCount = activeRemindersCount,
+            allNotesCount = allNotesCount,
+            totalStorageBytes = totalStorageBytes
         )
     }.stateIn(
         scope = viewModelScope,
@@ -217,24 +264,43 @@ class VoiceNoteViewModel(
         get() = _dialogsAndMessages.value.errorMessage
 
     fun startRecording() {
+        pendingStartRecordingJob?.cancel()
+        pendingStartRecordingJob = null
+        pendingPauseAfterStart = false
+        pendingStopAfterStart = false
         stopPlayback()
+        _dialogsAndMessages.value = _dialogsAndMessages.value.copy(isRecordingLocked = false)
 
+        if (!startAudioCaptureInternal()) return
+    }
+
+    private fun startAudioCaptureInternal(): Boolean {
         val newFile = audioFileManager.createOutputFile()
         val result = audioRecorder.start(newFile)
 
-        if (result.isSuccess) {
+        return if (result.isSuccess) {
             recordingElapsedMs = 0L
             lastResumeTimestamp = System.currentTimeMillis()
             _recordingStatus.value = RecordingStatus.Recording(0L, 0)
             startRecordingTimer()
+            true
         } else {
+            _recordingStatus.value = RecordingStatus.Idle
             _dialogsAndMessages.value = _dialogsAndMessages.value.copy(
+                isRecordingLocked = false,
                 errorMessage = "Failed to start recording: ${result.exceptionOrNull()?.message}"
             )
+            false
         }
     }
 
     fun pauseRecording() {
+        if (pendingStartRecordingJob?.isActive == true) {
+            pendingPauseAfterStart = true
+            recordingTimerJob?.cancel()
+            _recordingStatus.value = RecordingStatus.Paused(recordingElapsedMs)
+            return
+        }
         val result = audioRecorder.pause()
         if (result.isSuccess) {
             recordingTimerJob?.cancel()
@@ -267,6 +333,12 @@ class VoiceNoteViewModel(
      * transcription or AI processing, ensuring failures never destroy a note.
      */
     fun stopRecording() {
+        if (pendingStartRecordingJob?.isActive == true) {
+            // Mic has not opened yet because start chime/vibration is still playing.
+            // Defer stop or discard cleanly if too short rather than failing with empty file.
+            pendingStopAfterStart = true
+            return
+        }
         recordingTimerJob?.cancel()
         if (_recordingStatus.value is RecordingStatus.Recording) {
             val sessionDuration = System.currentTimeMillis() - lastResumeTimestamp
@@ -294,12 +366,19 @@ class VoiceNoteViewModel(
                     )
 
                     // 2. Update UI: trigger auto-scroll to the newest note and show confirmation
+                    val nextTab = if (_dialogsAndMessages.value.selectedTab == BottomTab.ARCHIVES) {
+                        BottomTab.NOTES
+                    } else {
+                        _dialogsAndMessages.value.selectedTab
+                    }
                     _dialogsAndMessages.value = _dialogsAndMessages.value.copy(
                         isSaveDialogVisible = false,
                         pendingSavedFile = null,
                         pendingDurationMs = 0L,
                         proposedTitle = "",
                         newlyCreatedNoteId = savedNote.id,
+                        isRecordingLocked = false,
+                        selectedTab = nextTab,
                         infoMessage = "Voice note saved."
                     )
 
@@ -310,6 +389,7 @@ class VoiceNoteViewModel(
                     }
                 } catch (e: Exception) {
                     _dialogsAndMessages.value = _dialogsAndMessages.value.copy(
+                        isRecordingLocked = false,
                         errorMessage = "Failed to save voice note: ${e.message}"
                     )
                 }
@@ -318,56 +398,148 @@ class VoiceNoteViewModel(
             _recordingStatus.value = RecordingStatus.Idle
             recordingElapsedMs = 0L
             _dialogsAndMessages.value = _dialogsAndMessages.value.copy(
+                isRecordingLocked = false,
                 errorMessage = "Recording ended: ${result.exceptionOrNull()?.message ?: "File was empty"}"
             )
         }
     }
 
     fun cancelRecording() {
+        pendingStartRecordingJob?.cancel()
+        pendingStartRecordingJob = null
+        pendingPauseAfterStart = false
+        pendingStopAfterStart = false
         recordingTimerJob?.cancel()
         audioRecorder.cancel()
         _recordingStatus.value = RecordingStatus.Idle
         recordingElapsedMs = 0L
+        _dialogsAndMessages.value = _dialogsAndMessages.value.copy(isRecordingLocked = false)
+    }
+
+    fun lockRecording() {
+        if (_recordingStatus.value !is RecordingStatus.Idle) {
+            soundEffectsManager.playLockSound()
+            _dialogsAndMessages.value = _dialogsAndMessages.value.copy(isRecordingLocked = true)
+        }
+    }
+
+    fun pauseRecordingWithFeedback() {
+        if (_recordingStatus.value is RecordingStatus.Recording) {
+            pauseRecording()
+            soundEffectsManager.playPauseSound()
+            _dialogsAndMessages.value = _dialogsAndMessages.value.copy(isRecordingLocked = true)
+        }
+    }
+
+    fun resumeRecordingWithFeedback() {
+        if (_recordingStatus.value is RecordingStatus.Paused) {
+            pendingPauseAfterStart = false
+            soundEffectsManager.playResumeSound()
+            if (pendingStartRecordingJob?.isActive != true) {
+                resumeRecording()
+            } else {
+                _recordingStatus.value = RecordingStatus.Recording(recordingElapsedMs, 0)
+            }
+        }
+    }
+
+    fun stopLockedRecording() {
+        if (_recordingStatus.value !is RecordingStatus.Idle) {
+            if (pendingStartRecordingJob?.isActive == true && !_dialogsAndMessages.value.isRecordingLocked) {
+                cancelLockedRecording()
+                return
+            }
+            stopRecording()
+            soundEffectsManager.playStopSound()
+        }
+    }
+
+    fun cancelLockedRecording() {
+        if (_recordingStatus.value !is RecordingStatus.Idle) {
+            cancelRecording()
+            soundEffectsManager.playCancelSound()
+            _dialogsAndMessages.value = _dialogsAndMessages.value.copy(
+                infoMessage = "Recording discarded."
+            )
+        }
+    }
+
+    fun onMicTargetHover() {
+        soundEffectsManager.playHoverTick()
     }
 
     /**
-     * Initiates Push to Talk recording: WhatsApp-style start sound chime + haptics,
-     * followed by microphone recording activation.
+     * Initiates Push to Talk recording: plays the WhatsApp-style start chime + stronger haptic pulse
+     * immediately, updates UI to active recording right away, and waits for the start chime and
+     * vibration to finish before opening the microphone so they are never captured in the audio.
      */
     fun startPushToTalkRecording() {
+        pendingStartRecordingJob?.cancel()
+        pendingStartRecordingJob = null
+        pendingPauseAfterStart = false
+        pendingStopAfterStart = false
+        stopPlayback()
+
         soundEffectsManager.playStartSound()
-        startRecording()
+
+        if (startSoundIsolationDelayMs <= 0L) {
+            startRecording()
+            return
+        }
+
+        recordingElapsedMs = 0L
+        lastResumeTimestamp = System.currentTimeMillis()
+        _dialogsAndMessages.value = _dialogsAndMessages.value.copy(isRecordingLocked = false)
+        _recordingStatus.value = RecordingStatus.Recording(0L, 0)
+
+        pendingStartRecordingJob = viewModelScope.launch {
+            delay(startSoundIsolationDelayMs)
+            pendingStartRecordingJob = null
+            if (_recordingStatus.value is RecordingStatus.Idle) return@launch
+
+            val started = startAudioCaptureInternal()
+            if (started) {
+                if (pendingStopAfterStart) {
+                    pendingStopAfterStart = false
+                    stopRecording()
+                } else if (pendingPauseAfterStart) {
+                    pendingPauseAfterStart = false
+                    pauseRecording()
+                }
+            }
+        }
     }
 
     /**
      * Completes Push to Talk recording when the mic button is released:
-     * - If held for less than 350ms, treats it as an accidental tap and discards without crashing.
-     * - Otherwise, plays the WhatsApp-style voice note sent sound and immediately persists the note.
+     * - If released before mic opened or held less than 350ms, treats as quick tap & discards cleanly.
+     * - Otherwise stops the microphone FIRST so the stop chime is never recorded, then plays stop sound.
      */
     fun stopPushToTalkRecording(holdDurationMs: Long = 0L) {
         if (_recordingStatus.value !is RecordingStatus.Recording) return
 
+        val isStillIsolatingStartSound = pendingStartRecordingJob?.isActive == true
         val duration = if (holdDurationMs > 0L) holdDurationMs else recordingElapsedMs + (System.currentTimeMillis() - lastResumeTimestamp)
-        if (duration < 350L) {
-            soundEffectsManager.playCancelSound()
+        if (isStillIsolatingStartSound || duration < 350L) {
             cancelRecording()
+            soundEffectsManager.playCancelSound()
             _dialogsAndMessages.value = _dialogsAndMessages.value.copy(
                 infoMessage = "Hold the button to record, release to save."
             )
             return
         }
 
-        soundEffectsManager.playStopSound()
         stopRecording()
+        soundEffectsManager.playStopSound()
     }
 
     /**
-     * Cancels Push to Talk recording (e.g. when user slides left to cancel).
+     * Cancels Push to Talk recording (e.g. when user drags to Discard).
      */
     fun cancelPushToTalkRecording() {
         if (_recordingStatus.value !is RecordingStatus.Idle) {
-            soundEffectsManager.playCancelSound()
             cancelRecording()
+            soundEffectsManager.playCancelSound()
             _dialogsAndMessages.value = _dialogsAndMessages.value.copy(
                 infoMessage = "Recording discarded."
             )
@@ -382,7 +554,7 @@ class VoiceNoteViewModel(
         recordingTimerJob?.cancel()
         recordingTimerJob = viewModelScope.launch {
             while (isActive && audioRecorder.isRecording && !audioRecorder.isPaused) {
-                delay(100)
+                delay(50)
                 val currentSessionDuration = System.currentTimeMillis() - lastResumeTimestamp
                 val currentTotalDuration = recordingElapsedMs + currentSessionDuration
                 val amp = audioRecorder.getMaxAmplitude()
@@ -541,6 +713,13 @@ class VoiceNoteViewModel(
 
     // --- Note Management Actions ---
 
+    fun selectTab(tab: BottomTab) {
+        if (_dialogsAndMessages.value.selectedTab != tab) {
+            soundEffectsManager.playTabSelectSound()
+            _dialogsAndMessages.value = _dialogsAndMessages.value.copy(selectedTab = tab)
+        }
+    }
+
     fun setSearchQuery(query: String) {
         _searchQuery.value = query
     }
@@ -548,6 +727,15 @@ class VoiceNoteViewModel(
     fun toggleStarred(note: VoiceNote) {
         viewModelScope.launch {
             repository.toggleStarred(note.id)
+        }
+    }
+
+    fun toggleArchived(note: VoiceNote) {
+        viewModelScope.launch {
+            repository.toggleArchived(note.id)
+            _dialogsAndMessages.value = _dialogsAndMessages.value.copy(
+                infoMessage = if (note.isArchived) "Restored to Notes" else "Moved to Archives"
+            )
         }
     }
 
@@ -626,6 +814,65 @@ class VoiceNoteViewModel(
 
     fun dismissDeleteDialog() {
         _dialogsAndMessages.value = _dialogsAndMessages.value.copy(noteToDelete = null)
+    }
+
+    fun deleteAllVoiceNotes() {
+        stopPlayback()
+        if (_recordingStatus.value !is RecordingStatus.Idle) {
+            cancelRecording()
+        }
+        viewModelScope.launch {
+            try {
+                com.example.reminder.ReminderRinger.stopRinging()
+                val snapshot = repository.getAllNotesSnapshot()
+                snapshot.forEach { note ->
+                    reminderManager.cancelAlarm(note.id)
+                }
+                val deletedCount = repository.deleteAllNotes()
+                _dialogsAndMessages.value = _dialogsAndMessages.value.copy(
+                    noteToDelete = null,
+                    editingNote = null,
+                    activeReminderDialogNote = null,
+                    infoMessage = if (deletedCount > 0) {
+                        "Deleted all $deletedCount voice notes and cleared audio storage."
+                    } else {
+                        "Storage is already empty."
+                    }
+                )
+            } catch (e: Exception) {
+                _dialogsAndMessages.value = _dialogsAndMessages.value.copy(
+                    errorMessage = "Failed to delete all voice notes: ${e.message}"
+                )
+            }
+        }
+    }
+
+    fun setStorageFolder(uriString: String?, displayName: String?) {
+        notebookPreferences.setStorageFolder(uriString, displayName)
+        audioFileManager.setCustomStorageFolder(uriString)
+        if (uriString.isNullOrBlank()) {
+            _dialogsAndMessages.value = _dialogsAndMessages.value.copy(
+                infoMessage = "Storage folder reset to Default App Storage."
+            )
+            return
+        }
+        val label = displayName?.takeIf { it.isNotBlank() } ?: uriString
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val paths = repository.getAllNotesSnapshot().map { it.filePath }
+                val synced = audioFileManager.syncExistingFilesToSelectedFolder(paths)
+                val msg = if (synced > 0) {
+                    "Storage folder set to \"$label\" ($synced recordings synced)."
+                } else {
+                    "Storage folder set to \"$label\"."
+                }
+                _dialogsAndMessages.value = _dialogsAndMessages.value.copy(infoMessage = msg)
+            } catch (_: Exception) {
+                _dialogsAndMessages.value = _dialogsAndMessages.value.copy(
+                    infoMessage = "Storage folder set to \"$label\"."
+                )
+            }
+        }
     }
 
     fun clearErrorMessage() {
@@ -929,7 +1176,7 @@ class VoiceNoteViewModel(
         val taskConfig = currentSettings.transcriptionAiConfig
         val provider = taskConfig.provider
         val isCloudConfigured = taskConfig.enabled &&
-                (aiManager.secureKeyStorage.isKeyAvailable(provider) ||
+                (aiManager.hasEligibleApiKey(AiTask.TRANSCRIPTION, taskConfig, currentSettings.apiProfiles) ||
                         (provider == AiProviderType.GEMINI && geminiTranscriber.isApiKeyConfigured()))
         val audioFile = File(note.filePath)
         if (!audioFile.exists() || audioFile.length() == 0L) return
@@ -1130,9 +1377,10 @@ class VoiceNoteViewModel(
                                     infoMessage = "AI transcription completed (${format.displayName})"
                                 )
                             } else {
+                                val errDetail = (aiResult.exceptionOrNull()?.message ?: "Unknown error").trimEnd('.')
                                 _dialogsAndMessages.value = _dialogsAndMessages.value.copy(
                                     aiTranscribingNoteId = null,
-                                    errorMessage = "Cloud transcription failed: ${aiResult.exceptionOrNull()?.message}. Recording preserved."
+                                    errorMessage = "Cloud transcription failed: $errDetail. Recording preserved."
                                 )
                             }
                         } catch (e: Exception) {
@@ -1154,8 +1402,11 @@ class VoiceNoteViewModel(
         // 2. Reminder Detection & Scheduling
         if (currentSettings.autoReminderDetection) {
             val localDetection = reminderManager.detectReminder(transcript)
-            val isCloudKeyAvailable = aiManager.secureKeyStorage.isKeyAvailable(currentSettings.reminderAiConfig.provider) ||
-                    (currentSettings.reminderAiConfig.provider == AiProviderType.GEMINI && geminiTranscriber.isApiKeyConfigured())
+            val isCloudKeyAvailable = aiManager.hasEligibleApiKey(
+                task = AiTask.REMINDER_INTERPRETATION,
+                config = currentSettings.reminderAiConfig,
+                profiles = currentSettings.apiProfiles
+            ) || (currentSettings.reminderAiConfig.provider == AiProviderType.GEMINI && geminiTranscriber.isApiKeyConfigured())
 
             val reminder = if (currentSettings.reminderAiConfig.enabled &&
                 currentSettings.fullAiMode &&
@@ -1548,8 +1799,11 @@ class VoiceNoteViewModel(
             return
         }
 
-        val hasKey = aiManager.secureKeyStorage.isKeyAvailable(provider) ||
-                (provider == AiProviderType.GEMINI && geminiTranscriber.isApiKeyConfigured())
+        val hasKey = aiManager.hasEligibleApiKey(
+            task = AiTask.TRANSCRIPTION,
+            config = taskConfig,
+            profiles = currentSettings.apiProfiles
+        ) || (provider == AiProviderType.GEMINI && geminiTranscriber.isApiKeyConfigured())
         if (!hasKey) {
             _dialogsAndMessages.value = _dialogsAndMessages.value.copy(
                 activeAiTranscribeDialogNote = null,
@@ -1602,6 +1856,7 @@ class VoiceNoteViewModel(
 
     override fun onCleared() {
         super.onCleared()
+        pendingStartRecordingJob?.cancel()
         recordingTimerJob?.cancel()
         playbackPollingJob?.cancel()
         audioRecorder.cancel()
@@ -1610,6 +1865,8 @@ class VoiceNoteViewModel(
     }
 
     companion object {
+        const val DEFAULT_START_SOUND_ISOLATION_DELAY_MS = 420L
+
         fun provideFactory(application: Application): androidx.lifecycle.ViewModelProvider.Factory {
             return object : androidx.lifecycle.ViewModelProvider.Factory {
                 @Suppress("UNCHECKED_CAST")

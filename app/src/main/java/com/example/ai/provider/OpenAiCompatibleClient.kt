@@ -9,9 +9,11 @@ import com.example.reminder.ReminderAction
 import com.example.transcription.GeminiTranscriptionFormat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.Dns
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.asRequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -19,6 +21,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
+import java.net.Inet4Address
+import java.net.InetAddress
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -27,16 +31,33 @@ import java.util.concurrent.TimeUnit
 private const val TAG = "OpenAiCompatibleClient"
 private const val DEFAULT_BASE_URL = "https://api.openai.com/v1"
 
+private fun createResilientOpenAiHttpClient(): OkHttpClient {
+    val ipv4FirstDns = object : Dns {
+        override fun lookup(hostname: String): List<InetAddress> {
+            return try {
+                Dns.SYSTEM.lookup(hostname).sortedBy { if (it is Inet4Address) 0 else 1 }
+            } catch (e: Exception) {
+                Dns.SYSTEM.lookup(hostname)
+            }
+        }
+    }
+    return OkHttpClient.Builder()
+        .dns(ipv4FirstDns)
+        .protocols(listOf(Protocol.HTTP_1_1))
+        .retryOnConnectionFailure(true)
+        .connectTimeout(25, TimeUnit.SECONDS)
+        .readTimeout(90, TimeUnit.SECONDS)
+        .writeTimeout(90, TimeUnit.SECONDS)
+        .callTimeout(120, TimeUnit.SECONDS)
+        .build()
+}
+
 /**
  * Reusable client for standard OpenAI-compatible REST APIs.
  * Supports audio transcription (/audio/transcriptions) and text/chat completions (/chat/completions).
  */
 class OpenAiCompatibleClient(
-    private val httpClient: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(60, TimeUnit.SECONDS)
-        .readTimeout(60, TimeUnit.SECONDS)
-        .writeTimeout(60, TimeUnit.SECONDS)
-        .build(),
+    private val httpClient: OkHttpClient = createResilientOpenAiHttpClient(),
     private val usageTracker: AiUsageTracker? = null
 ) {
 

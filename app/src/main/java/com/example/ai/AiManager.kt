@@ -79,6 +79,22 @@ class AiManager(
     }
 
     /**
+     * Returns true if at least one enabled candidate profile for the task has an API key configured
+     * (either profile-specific or provider-level fallback).
+     */
+    fun hasEligibleApiKey(
+        task: AiTask,
+        config: TaskAiConfig,
+        profiles: List<ApiProfile> = emptyList()
+    ): Boolean {
+        if (!config.enabled) return false
+        val candidates = resolveCandidateProfiles(task, config, profiles)
+        return candidates.any { profile ->
+            !secureKeyStorage.getProfileKey(profile.id, profile.provider).isNullOrBlank()
+        }
+    }
+
+    /**
      * Transcribes audio using candidate profiles with automatic failover on quota / rate limit.
      */
     suspend fun transcribeAudio(
@@ -103,20 +119,24 @@ class AiManager(
         }
 
         val candidates = resolveCandidateProfiles(AiTask.TRANSCRIPTION, config, profiles)
-        var lastError: Throwable? = null
+        var lastApiError: Throwable? = null
+        var lastQuotaError: Throwable? = null
+        var firstMissingKeyError: Throwable? = null
 
         for (profile in candidates) {
             val apiKey = secureKeyStorage.getProfileKey(profile.id, profile.provider)
             if (apiKey.isNullOrBlank()) {
-                Log.w(TAG, "Profile '${profile.name}' has no API key configured. Trying next profile...")
-                lastError = IllegalStateException("Missing API key for ${profile.name} (${profile.provider.displayName}).")
+                Log.w(TAG, "Profile '${profile.name}' has no API key configured. Skipping...")
+                if (firstMissingKeyError == null) {
+                    firstMissingKeyError = IllegalStateException("Missing API key for ${profile.name} (${profile.provider.displayName}).")
+                }
                 continue
             }
 
             val quotaStatus = usageTracker.getProfileQuotaStatus(profile)
             if (quotaStatus.isQuotaExhausted) {
                 Log.w(TAG, "Profile '${profile.name}' quota is exhausted (${quotaStatus.consumed}/${quotaStatus.limit ?: "429"}). Failing over...")
-                lastError = IllegalStateException("Profile '${profile.name}' quota exhausted.")
+                lastQuotaError = IllegalStateException("Profile '${profile.name}' quota exhausted.")
                 continue
             }
 
@@ -155,11 +175,17 @@ class AiManager(
             val msg = ex?.message ?: ""
             val isQuota = msg.contains("429") || msg.contains("quota", ignoreCase = true) || msg.contains("rate limit", ignoreCase = true)
             usageTracker.recordProfileFailure(profile.id, AiTask.TRANSCRIPTION, profile.provider, isQuotaBlocked = isQuota)
-            lastError = ex
+            if (ex != null) {
+                lastApiError = ex
+            }
             Log.w(TAG, "Profile '${profile.name}' failed ($msg). Switching to next eligible profile...")
         }
 
-        return Result.failure(lastError ?: IllegalStateException("All configured API profiles failed to transcribe audio."))
+        val finalError = lastApiError
+            ?: lastQuotaError
+            ?: firstMissingKeyError
+            ?: IllegalStateException("All configured API profiles failed to transcribe audio.")
+        return Result.failure(finalError)
     }
 
     /**
@@ -185,20 +211,24 @@ class AiManager(
         }
 
         val candidates = resolveCandidateProfiles(AiTask.REMINDER_INTERPRETATION, config, profiles)
-        var lastError: Throwable? = null
+        var lastApiError: Throwable? = null
+        var lastQuotaError: Throwable? = null
+        var firstMissingKeyError: Throwable? = null
 
         for (profile in candidates) {
             val apiKey = secureKeyStorage.getProfileKey(profile.id, profile.provider)
             if (apiKey.isNullOrBlank()) {
-                Log.w(TAG, "Profile '${profile.name}' has no API key configured. Trying next profile...")
-                lastError = IllegalStateException("Missing API key for ${profile.name} (${profile.provider.displayName}).")
+                Log.w(TAG, "Profile '${profile.name}' has no API key configured. Skipping...")
+                if (firstMissingKeyError == null) {
+                    firstMissingKeyError = IllegalStateException("Missing API key for ${profile.name} (${profile.provider.displayName}).")
+                }
                 continue
             }
 
             val quotaStatus = usageTracker.getProfileQuotaStatus(profile)
             if (quotaStatus.isQuotaExhausted) {
                 Log.w(TAG, "Profile '${profile.name}' quota exhausted. Failing over...")
-                lastError = IllegalStateException("Profile '${profile.name}' quota exhausted.")
+                lastQuotaError = IllegalStateException("Profile '${profile.name}' quota exhausted.")
                 continue
             }
 
@@ -235,11 +265,17 @@ class AiManager(
             val msg = ex?.message ?: ""
             val isQuota = msg.contains("429") || msg.contains("quota", ignoreCase = true) || msg.contains("rate limit", ignoreCase = true)
             usageTracker.recordProfileFailure(profile.id, AiTask.REMINDER_INTERPRETATION, profile.provider, isQuotaBlocked = isQuota)
-            lastError = ex
+            if (ex != null) {
+                lastApiError = ex
+            }
             Log.w(TAG, "Profile '${profile.name}' reminder interpretation failed ($msg). Switching to next profile...")
         }
 
-        return Result.failure(lastError ?: IllegalStateException("All configured API profiles failed to interpret reminder."))
+        val finalError = lastApiError
+            ?: lastQuotaError
+            ?: firstMissingKeyError
+            ?: IllegalStateException("All configured API profiles failed to interpret reminder.")
+        return Result.failure(finalError)
     }
 
     /**
@@ -266,20 +302,24 @@ class AiManager(
         }
 
         val candidates = resolveCandidateProfiles(AiTask.TRANSCRIPT_FORMATTING, config, profiles)
-        var lastError: Throwable? = null
+        var lastApiError: Throwable? = null
+        var lastQuotaError: Throwable? = null
+        var firstMissingKeyError: Throwable? = null
 
         for (profile in candidates) {
             val apiKey = secureKeyStorage.getProfileKey(profile.id, profile.provider)
             if (apiKey.isNullOrBlank()) {
-                Log.w(TAG, "Profile '${profile.name}' has no API key configured. Trying next profile...")
-                lastError = IllegalStateException("Missing API key for ${profile.name} (${profile.provider.displayName}).")
+                Log.w(TAG, "Profile '${profile.name}' has no API key configured. Skipping...")
+                if (firstMissingKeyError == null) {
+                    firstMissingKeyError = IllegalStateException("Missing API key for ${profile.name} (${profile.provider.displayName}).")
+                }
                 continue
             }
 
             val quotaStatus = usageTracker.getProfileQuotaStatus(profile)
             if (quotaStatus.isQuotaExhausted) {
                 Log.w(TAG, "Profile '${profile.name}' quota exhausted. Failing over...")
-                lastError = IllegalStateException("Profile '${profile.name}' quota exhausted.")
+                lastQuotaError = IllegalStateException("Profile '${profile.name}' quota exhausted.")
                 continue
             }
 
@@ -318,11 +358,17 @@ class AiManager(
             val msg = ex?.message ?: ""
             val isQuota = msg.contains("429") || msg.contains("quota", ignoreCase = true) || msg.contains("rate limit", ignoreCase = true)
             usageTracker.recordProfileFailure(profile.id, AiTask.TRANSCRIPT_FORMATTING, profile.provider, isQuotaBlocked = isQuota)
-            lastError = ex
+            if (ex != null) {
+                lastApiError = ex
+            }
             Log.w(TAG, "Profile '${profile.name}' formatting failed ($msg). Switching to next profile...")
         }
 
-        return Result.failure(lastError ?: IllegalStateException("All configured API profiles failed to format transcript."))
+        val finalError = lastApiError
+            ?: lastQuotaError
+            ?: firstMissingKeyError
+            ?: IllegalStateException("All configured API profiles failed to format transcript.")
+        return Result.failure(finalError)
     }
 
     /**

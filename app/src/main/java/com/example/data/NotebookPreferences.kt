@@ -72,7 +72,9 @@ data class NotebookSettings(
     val transcriptionAiConfig: TaskAiConfig = TaskAiConfig(task = AiTask.TRANSCRIPTION),
     val reminderAiConfig: TaskAiConfig = TaskAiConfig(task = AiTask.REMINDER_INTERPRETATION),
     val formattingAiConfig: TaskAiConfig = TaskAiConfig(task = AiTask.TRANSCRIPT_FORMATTING),
-    val micInputMode: MicInputMode = MicInputMode.TRADITIONAL
+    val micInputMode: MicInputMode = MicInputMode.TRADITIONAL,
+    val customStorageFolderUri: String? = null,
+    val customStorageFolderName: String? = null
 )
 
 /**
@@ -119,6 +121,9 @@ class NotebookPreferences(context: Context) {
         val micModeId = prefs.getString(KEY_MIC_INPUT_MODE, MicInputMode.TRADITIONAL.id)
         val micMode = MicInputMode.values().find { it.id == micModeId } ?: MicInputMode.TRADITIONAL
 
+        val storageFolderUri = prefs.getString(KEY_STORAGE_FOLDER_URI, null)
+        val storageFolderName = prefs.getString(KEY_STORAGE_FOLDER_NAME, null)
+
         return NotebookSettings(
             autoTitleGeneration = prefs.getBoolean(KEY_AUTO_TITLE, true),
             autoTranscription = prefs.getBoolean(KEY_AUTO_TRANSCRIBE, true),
@@ -133,7 +138,9 @@ class NotebookPreferences(context: Context) {
             transcriptionAiConfig = loadTaskConfig(AiTask.TRANSCRIPTION, profiles),
             reminderAiConfig = loadTaskConfig(AiTask.REMINDER_INTERPRETATION, profiles),
             formattingAiConfig = loadTaskConfig(AiTask.TRANSCRIPT_FORMATTING, profiles),
-            micInputMode = micMode
+            micInputMode = micMode,
+            customStorageFolderUri = storageFolderUri,
+            customStorageFolderName = storageFolderName
         )
     }
 
@@ -288,10 +295,10 @@ class NotebookPreferences(context: Context) {
         val providerId = prefs.getString("${prefix}_provider", AiProviderType.GEMINI.id) ?: AiProviderType.GEMINI.id
         val provider = AiProviderType.values().find { it.id == providerId } ?: AiProviderType.GEMINI
         val rawModel = prefs.getString("${prefix}_model", null)
-        val model = if (provider == AiProviderType.GEMINI && (rawModel == "gemini-3.8-flash" || rawModel == "gemini-2.5-flash" || rawModel.isNullOrBlank())) {
+        val model = if (rawModel.isNullOrBlank()) {
             TaskAiConfig.getDefaultModel(task, provider)
         } else {
-            rawModel ?: TaskAiConfig.getDefaultModel(task, provider)
+            rawModel
         }
         val endpoint = prefs.getString("${prefix}_endpoint", "") ?: ""
 
@@ -384,6 +391,28 @@ class NotebookPreferences(context: Context) {
         _settings.value = _settings.value.copy(micInputMode = mode)
     }
 
+    fun setStorageFolder(uri: String?, displayName: String?) {
+        val editor = prefs.edit()
+        if (uri.isNullOrBlank()) {
+            editor.remove(KEY_STORAGE_FOLDER_URI)
+            editor.remove(KEY_STORAGE_FOLDER_NAME)
+            editor.apply()
+            _settings.value = _settings.value.copy(
+                customStorageFolderUri = null,
+                customStorageFolderName = null
+            )
+        } else {
+            val resolvedName = displayName?.takeIf { it.isNotBlank() } ?: uri
+            editor.putString(KEY_STORAGE_FOLDER_URI, uri)
+            editor.putString(KEY_STORAGE_FOLDER_NAME, resolvedName)
+            editor.apply()
+            _settings.value = _settings.value.copy(
+                customStorageFolderUri = uri,
+                customStorageFolderName = resolvedName
+            )
+        }
+    }
+
     companion object {
         private const val PREFS_NAME = "ai_voice_notebook_prefs"
         private const val KEY_TRANSCRIPTION_MODE = "pref_transcription_mode"
@@ -397,5 +426,7 @@ class NotebookPreferences(context: Context) {
         private const val KEY_FULL_AI_MODE = "pref_full_ai_mode"
         private const val KEY_API_PROFILES = "pref_api_profiles_json"
         private const val KEY_MIC_INPUT_MODE = "pref_mic_input_mode"
+        private const val KEY_STORAGE_FOLDER_URI = "pref_storage_folder_uri"
+        private const val KEY_STORAGE_FOLDER_NAME = "pref_storage_folder_name"
     }
 }

@@ -36,7 +36,10 @@ interface VoiceNoteRepository {
     suspend fun getActiveFutureReminders(currentTime: Long): List<VoiceNote>
     suspend fun findActiveReminderByQuery(query: String): VoiceNote?
     suspend fun toggleStarred(id: Long)
+    suspend fun toggleArchived(id: Long)
     suspend fun deleteNote(note: VoiceNote): Boolean
+    suspend fun getAllNotesSnapshot(): List<VoiceNote>
+    suspend fun deleteAllNotes(): Int
 }
 
 class VoiceNoteRepositoryImpl(
@@ -67,6 +70,7 @@ class VoiceNoteRepositoryImpl(
         tags: String,
         transcription: String?
     ): VoiceNote {
+        audioFileManager.syncFileToSelectedFolder(file)
         val fileSize = file.length()
         val entity = VoiceNoteEntity(
             title = title.ifBlank { "Voice Note" },
@@ -138,11 +142,26 @@ class VoiceNoteRepositoryImpl(
         dao.toggleStarred(id)
     }
 
+    override suspend fun toggleArchived(id: Long) {
+        dao.toggleArchived(id)
+    }
+
     override suspend fun deleteNote(note: VoiceNote): Boolean {
         // 1. Delete the physical audio file from device storage
         audioFileManager.deleteAudioFile(note.filePath)
         // 2. Delete the database record
         dao.deleteVoiceNoteById(note.id)
         return true
+    }
+
+    override suspend fun getAllNotesSnapshot(): List<VoiceNote> {
+        return dao.getAllVoiceNotesOnce().map { it.toDomain() }
+    }
+
+    override suspend fun deleteAllNotes(): Int {
+        val allNotes = dao.getAllVoiceNotesOnce()
+        audioFileManager.deleteAllAudioFiles(allNotes.map { it.filePath })
+        dao.deleteAllVoiceNotes()
+        return allNotes.size
     }
 }

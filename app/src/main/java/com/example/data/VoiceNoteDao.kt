@@ -18,6 +18,9 @@ interface VoiceNoteDao {
     @Query("SELECT * FROM voice_notes ORDER BY isStarred DESC, createdAtTimestamp DESC")
     fun getAllVoiceNotes(): Flow<List<VoiceNoteEntity>>
 
+    @Query("SELECT * FROM voice_notes")
+    suspend fun getAllVoiceNotesOnce(): List<VoiceNoteEntity>
+
     @Query("SELECT * FROM voice_notes WHERE id = :id LIMIT 1")
     suspend fun getVoiceNoteById(id: Long): VoiceNoteEntity?
 
@@ -40,6 +43,9 @@ interface VoiceNoteDao {
     @Query("DELETE FROM voice_notes WHERE id = :id")
     suspend fun deleteVoiceNoteById(id: Long)
 
+    @Query("DELETE FROM voice_notes")
+    suspend fun deleteAllVoiceNotes()
+
     @Query("UPDATE voice_notes SET title = :newTitle WHERE id = :id")
     suspend fun updateTitle(id: Long, newTitle: String)
 
@@ -51,6 +57,9 @@ interface VoiceNoteDao {
 
     @Query("UPDATE voice_notes SET isStarred = NOT isStarred WHERE id = :id")
     suspend fun toggleStarred(id: Long)
+
+    @Query("UPDATE voice_notes SET isArchived = NOT isArchived WHERE id = :id")
+    suspend fun toggleArchived(id: Long)
 
     @Query("UPDATE voice_notes SET reminderTimestamp = :reminderTimestamp WHERE id = :id")
     suspend fun updateReminder(id: Long, reminderTimestamp: Long?)
