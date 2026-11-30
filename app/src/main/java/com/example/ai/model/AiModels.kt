@@ -1,9 +1,7 @@
 package com.example.ai.model
 
-import com.example.transcription.GeminiTranscriptionFormat
-
 /**
- * Supported tasks that can be independently configured with AI providers.
+ * Supported tasks that can be independently configured with Gemini API keys and models.
  */
 enum class AiTask(
     val id: String,
@@ -28,7 +26,7 @@ enum class AiTask(
 }
 
 /**
- * Supported AI provider types.
+ * Supported AI provider type (Google Gemini only).
  */
 enum class AiProviderType(
     val id: String,
@@ -39,11 +37,6 @@ enum class AiProviderType(
         id = "gemini",
         displayName = "Google Gemini",
         defaultBaseUrl = "https://generativelanguage.googleapis.com"
-    ),
-    OPENAI_COMPATIBLE(
-        id = "openai_compatible",
-        displayName = "OpenAI-Compatible",
-        defaultBaseUrl = "https://api.openai.com/v1"
     )
 }
 
@@ -79,7 +72,7 @@ data class ApiProfile(
     val id: String = java.util.UUID.randomUUID().toString(),
     val name: String,
     val provider: AiProviderType = AiProviderType.GEMINI,
-    val model: String = "gemini-3.5-flash",
+    val model: String = "gemini-3.5-flash-lite",
     val customEndpoint: String = "",
     val isEnabled: Boolean = true,
     val quotaConfig: ProfileQuotaConfig = ProfileQuotaConfig()
@@ -104,8 +97,9 @@ data class ProfileQuotaStatus(
 )
 
 /**
- * Task-specific AI configuration.
- * Each task has its own provider, model, endpoint, preferred profile, and fallback profiles.
+ * Task-specific Gemini configuration.
+ * Each task selects whether cloud AI is enabled, which Gemini model/key to prefer first,
+ * and automatically fails over across all remaining verified Gemini APIs.
  */
 data class TaskAiConfig(
     val task: AiTask,
@@ -117,15 +111,8 @@ data class TaskAiConfig(
     val fallbackProfileIds: List<String> = emptyList()
 ) {
     companion object {
-        fun getDefaultModel(task: AiTask, provider: AiProviderType): String {
-            return when (provider) {
-                AiProviderType.GEMINI -> "gemini-3.5-flash"
-                AiProviderType.OPENAI_COMPATIBLE -> when (task) {
-                    AiTask.TRANSCRIPTION -> "whisper-1"
-                    AiTask.REMINDER_INTERPRETATION -> "gpt-4o-mini"
-                    AiTask.TRANSCRIPT_FORMATTING -> "gpt-4o-mini"
-                }
-            }
+        fun getDefaultModel(task: AiTask, provider: AiProviderType = AiProviderType.GEMINI): String {
+            return "gemini-3.5-flash-lite"
         }
     }
 }
@@ -145,4 +132,3 @@ data class AiUsageRecord(
 ) {
     val totalRequests: Int get() = successCount + failureCount + quotaBlockedCount
 }
-

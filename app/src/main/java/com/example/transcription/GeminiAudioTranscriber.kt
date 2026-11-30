@@ -4,10 +4,12 @@ import android.content.Context
 import android.util.Base64
 import android.util.Log
 import com.example.BuildConfig
+import com.example.ai.provider.FastConnectDns
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
@@ -17,7 +19,7 @@ import java.io.IOException
 import java.util.concurrent.TimeUnit
 
 private const val TAG = "GeminiAudioTranscriber"
-private const val MODEL_NAME = "gemini-3.5-flash"
+private const val MODEL_NAME = "gemini-3.5-flash-lite"
 private const val GEMINI_API_URL = "https://generativelanguage.googleapis.com/v1beta/models/$MODEL_NAME:generateContent"
 
 /**
@@ -83,9 +85,11 @@ class GeminiAudioTranscriber(
 ) {
 
     private val httpClient = OkHttpClient.Builder()
-        .connectTimeout(60, TimeUnit.SECONDS)
-        .readTimeout(60, TimeUnit.SECONDS)
-        .writeTimeout(60, TimeUnit.SECONDS)
+        .dns(FastConnectDns)
+        .protocols(listOf(Protocol.HTTP_1_1))
+        .connectTimeout(12, TimeUnit.SECONDS)
+        .readTimeout(45, TimeUnit.SECONDS)
+        .writeTimeout(30, TimeUnit.SECONDS)
         .build()
 
     /**
@@ -180,7 +184,10 @@ class GeminiAudioTranscriber(
                 put("contents", contentsArray)
 
                 val generationConfig = JSONObject().apply {
-                    put("temperature", 0.1)
+                    put("temperature", 0.0)
+                    put("thinkingConfig", JSONObject().apply {
+                        put("thinkingLevel", "minimal")
+                    })
                 }
                 put("generationConfig", generationConfig)
             }
@@ -189,7 +196,9 @@ class GeminiAudioTranscriber(
             val requestBody = requestJson.toString().toRequestBody(mediaType)
 
             val request = Request.Builder()
-                .url("$GEMINI_API_URL?key=$apiKey")
+                .url(GEMINI_API_URL)
+                .header("x-goog-api-key", apiKey.trim())
+                .header("Accept", "application/json")
                 .post(requestBody)
                 .build()
 

@@ -166,7 +166,7 @@ fun GeminiTranscribeDialog(
                         Column {
                             Text(
                                 text = if (isApiKeyConfigured) {
-                                    "Gemini 3.5 Flash Ready"
+                                    "Gemini 3.5 Flash Lite Ready"
                                 } else {
                                     "Gemini API Key Required"
                                 },

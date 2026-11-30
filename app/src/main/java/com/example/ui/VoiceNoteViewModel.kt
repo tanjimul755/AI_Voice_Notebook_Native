@@ -131,7 +131,8 @@ private data class DialogsAndMessages(
     val settings: NotebookSettings = NotebookSettings(),
     val activeFormatDialogNote: VoiceNote? = null,
     val selectedTab: BottomTab = BottomTab.NOTES,
-    val isRecordingLocked: Boolean = false
+    val isRecordingLocked: Boolean = false,
+    val usageRevision: Long = 0L
 )
 
 class VoiceNoteViewModel(
@@ -172,6 +173,11 @@ class VoiceNoteViewModel(
             notebookPreferences.settings.collect { newSettings ->
                 audioFileManager.setCustomStorageFolder(newSettings.customStorageFolderUri)
                 _dialogsAndMessages.value = _dialogsAndMessages.value.copy(settings = newSettings)
+            }
+        }
+        viewModelScope.launch {
+            aiManager.usageTracker.profileUsageVersion.collect { rev ->
+                _dialogsAndMessages.value = _dialogsAndMessages.value.copy(usageRevision = rev)
             }
         }
     }
@@ -235,7 +241,10 @@ class VoiceNoteViewModel(
             aiTranscribingNoteId = dm.aiTranscribingNoteId,
             activeAiTranscribeDialogNote = dm.activeAiTranscribeDialogNote,
             activeReminderDialogNote = dm.activeReminderDialogNote,
-            isGeminiApiKeyConfigured = aiManager.secureKeyStorage.isKeyAvailable(AiProviderType.GEMINI),
+            isGeminiApiKeyConfigured = aiManager.secureKeyStorage.isKeyAvailable(AiProviderType.GEMINI) ||
+                dm.settings.apiProfiles.any { profile ->
+                    profile.isEnabled && !aiManager.secureKeyStorage.getProfileKey(profile.id, AiProviderType.GEMINI).isNullOrBlank()
+                },
             isSettingsDialogVisible = dm.isSettingsDialogVisible,
             newlyCreatedNoteId = dm.newlyCreatedNoteId,
             settings = dm.settings,
@@ -939,15 +948,21 @@ class VoiceNoteViewModel(
 
     fun saveApiKey(provider: AiProviderType, key: String) {
         aiManager.secureKeyStorage.saveApiKey(provider, key)
+        if (provider == AiProviderType.GEMINI) {
+            aiManager.secureKeyStorage.saveProfileKey(NotebookPreferences.MAIN_GEMINI_PROFILE_ID, key)
+        }
         _dialogsAndMessages.value = _dialogsAndMessages.value.copy(
-            infoMessage = "${provider.displayName} API key saved."
+            infoMessage = "Main Gemini API key saved."
         )
     }
 
     fun removeApiKey(provider: AiProviderType) {
         aiManager.secureKeyStorage.removeApiKey(provider)
+        if (provider == AiProviderType.GEMINI) {
+            aiManager.secureKeyStorage.removeProfileKey(NotebookPreferences.MAIN_GEMINI_PROFILE_ID)
+        }
         _dialogsAndMessages.value = _dialogsAndMessages.value.copy(
-            infoMessage = "${provider.displayName} API key removed."
+            infoMessage = "Custom Main Gemini API key cleared (using built-in default if available)."
         )
     }
 
@@ -977,39 +992,226 @@ class VoiceNoteViewModel(
         notebookPreferences.saveProfile(profile)
         if (!apiKey.isNullOrBlank()) {
             aiManager.secureKeyStorage.saveProfileKey(profile.id, apiKey)
+            if (profile.id == NotebookPreferences.MAIN_GEMINI_PROFILE_ID) {
+                aiManager.secureKeyStorage.saveApiKey(AiProviderType.GEMINI, apiKey)
+            }
         }
         _dialogsAndMessages.value = _dialogsAndMessages.value.copy(
-            infoMessage = "Profile '${profile.name}' saved."
+            infoMessage = "'${profile.name}' updated."
         )
+    }
+
+    fun testAndSaveMainGeminiKey(
+        apiKey: String,
+        model: String = com.example.ai.provider.DEFAULT_GEMINI_MODEL,
+        onResult: (Result<String>) -> Unit
+    ) {
+        val cleanKey = apiKey.trim()
+        if (cleanKey.isBlank()) {
+            onResult(Result.failure(IllegalArgumentException("Please enter a Gemini API key.")))
+            return
+        }
+        val resolvedModel = model.ifBlank { com.example.ai.provider.DEFAULT_GEMINI_MODEL }
+        viewModelScope.launch {
+            val verification = aiManager.verifyGeminiKeyForStorage(
+                apiKey = cleanKey,
+                modelName = resolvedModel
+            )
+            if (verification.canSave) {
+                aiManager.secureKeyStorage.saveApiKey(AiProviderType.GEMINI, cleanKey)
+                aiManager.secureKeyStorage.saveProfileKey(NotebookPreferences.MAIN_GEMINI_PROFILE_ID, cleanKey)
+                val existingMain = notebookPreferences.getProfile(NotebookPreferences.MAIN_GEMINI_PROFILE_ID)
+                if (existingMain != null) {
+                    notebookPreferences.saveProfile(existingMain.copy(model = resolvedModel))
+                }
+                if (verification.isQuotaLimited) {
+                    aiManager.usageTracker.recordProfileFailure(
+                        NotebookPreferences.MAIN_GEMINI_PROFILE_ID,
+                        AiTask.TRANSCRIPTION,
+                        AiProviderType.GEMINI,
+                        isQuotaBlocked = true
+                    )
+                } else {
+                    aiManager.usageTracker.recordProfileSuccess(
+                        NotebookPreferences.MAIN_GEMINI_PROFILE_ID,
+                        AiTask.TRANSCRIPTION,
+                        AiProviderType.GEMINI
+                    )
+                }
+                _dialogsAndMessages.value = _dialogsAndMessages.value.copy(
+                    infoMessage = if (verification.isQuotaLimited) {
+                        "Main Gemini API key saved (currently at quota limit 429 — will resume automatically once quota renews)."
+                    } else {
+                        "Main Gemini API key verified and saved."
+                    }
+                )
+                onResult(Result.success(verification.message))
+            } else {
+                val err = verification.error ?: IllegalStateException(verification.message)
+                onResult(Result.failure(err))
+            }
+        }
+    }
+
+    /**
+     * Verifies a new external Gemini API key via live test call; adds it to the backup list
+     * when it connects OR when it returns HTTP 429 (valid key whose quota will renew soon).
+     */
+    fun testAndAddGeminiProfile(
+        name: String,
+        apiKey: String,
+        model: String = com.example.ai.provider.DEFAULT_GEMINI_MODEL,
+        onResult: (Result<ApiProfile>) -> Unit
+    ) {
+        val cleanKey = apiKey.trim()
+        if (cleanKey.isBlank()) {
+            onResult(Result.failure(IllegalArgumentException("Please enter a Gemini API key.")))
+            return
+        }
+        val resolvedModel = model.ifBlank { com.example.ai.provider.DEFAULT_GEMINI_MODEL }
+        viewModelScope.launch {
+            val verification = aiManager.verifyGeminiKeyForStorage(
+                apiKey = cleanKey,
+                modelName = resolvedModel
+            )
+            if (verification.canSave) {
+                val currentProfiles = notebookPreferences.getAllProfiles()
+                val backupCount = currentProfiles.count { it.id != NotebookPreferences.MAIN_GEMINI_PROFILE_ID }
+                val finalName = name.trim().ifBlank { "Backup Gemini ${backupCount + 1}" }
+                val newProfile = ApiProfile(
+                    name = finalName,
+                    provider = AiProviderType.GEMINI,
+                    model = resolvedModel,
+                    isEnabled = true
+                )
+                notebookPreferences.saveProfile(newProfile)
+                aiManager.secureKeyStorage.saveProfileKey(newProfile.id, cleanKey)
+                if (verification.isQuotaLimited) {
+                    aiManager.usageTracker.recordProfileFailure(
+                        newProfile.id,
+                        AiTask.TRANSCRIPTION,
+                        AiProviderType.GEMINI,
+                        isQuotaBlocked = true
+                    )
+                } else {
+                    aiManager.usageTracker.recordProfileSuccess(
+                        newProfile.id,
+                        AiTask.TRANSCRIPTION,
+                        AiProviderType.GEMINI
+                    )
+                }
+                _dialogsAndMessages.value = _dialogsAndMessages.value.copy(
+                    infoMessage = if (verification.isQuotaLimited) {
+                        "Added '$finalName' (valid key — currently at quota limit 429; saved for automatic use once quota renews)."
+                    } else {
+                        "Connected & added '$finalName' to your backup Gemini APIs."
+                    }
+                )
+                onResult(Result.success(newProfile))
+            } else {
+                val err = verification.error
+                    ?: IllegalStateException(verification.message.ifBlank { "Connection test failed. Key was not added." })
+                onResult(Result.failure(err))
+            }
+        }
+    }
+
+    /**
+     * Updates an existing backup Gemini API's nickname and/or API key.
+     * If a new key is provided, verifies it first and accepts both connected keys and valid 429-limited keys.
+     */
+    fun testAndUpdateBackupGeminiProfile(
+        profile: ApiProfile,
+        newName: String,
+        newApiKey: String?,
+        onResult: (Result<ApiProfile>) -> Unit
+    ) {
+        val cleanName = newName.trim().ifBlank { profile.name }
+        val cleanKey = newApiKey?.trim().orEmpty()
+        val resolvedModel = com.example.ai.provider.DEFAULT_GEMINI_MODEL
+
+        if (cleanKey.isBlank()) {
+            val updated = profile.copy(name = cleanName, model = resolvedModel)
+            notebookPreferences.saveProfile(updated)
+            _dialogsAndMessages.value = _dialogsAndMessages.value.copy(
+                infoMessage = "Updated '$cleanName'."
+            )
+            onResult(Result.success(updated))
+            return
+        }
+
+        viewModelScope.launch {
+            val verification = aiManager.verifyGeminiKeyForStorage(
+                apiKey = cleanKey,
+                modelName = resolvedModel
+            )
+            if (verification.canSave) {
+                val updated = profile.copy(name = cleanName, model = resolvedModel)
+                notebookPreferences.saveProfile(updated)
+                aiManager.secureKeyStorage.saveProfileKey(updated.id, cleanKey)
+                if (verification.isQuotaLimited) {
+                    aiManager.usageTracker.recordProfileFailure(
+                        updated.id,
+                        AiTask.TRANSCRIPTION,
+                        AiProviderType.GEMINI,
+                        isQuotaBlocked = true
+                    )
+                } else {
+                    aiManager.usageTracker.recordProfileSuccess(
+                        updated.id,
+                        AiTask.TRANSCRIPTION,
+                        AiProviderType.GEMINI
+                    )
+                }
+                _dialogsAndMessages.value = _dialogsAndMessages.value.copy(
+                    infoMessage = if (verification.isQuotaLimited) {
+                        "Updated '$cleanName' (valid key — currently at quota limit 429; ready once quota renews)."
+                    } else {
+                        "Verified & updated key for '$cleanName'."
+                    }
+                )
+                onResult(Result.success(updated))
+            } else {
+                val err = verification.error
+                    ?: IllegalStateException(verification.message.ifBlank { "Connection test failed. Key was not updated." })
+                onResult(Result.failure(err))
+            }
+        }
     }
 
     fun deleteProfile(profileId: String) {
         val profile = notebookPreferences.getProfile(profileId)
-        val name = profile?.name ?: "Profile"
+        val name = profile?.name ?: "Gemini API"
         notebookPreferences.deleteProfile(profileId)
         aiManager.secureKeyStorage.removeProfileKey(profileId)
         aiManager.usageTracker.resetProfileUsage(profileId)
         _dialogsAndMessages.value = _dialogsAndMessages.value.copy(
-            infoMessage = "Profile '$name' deleted."
+            infoMessage = "'$name' removed."
         )
     }
 
     fun saveProfileApiKey(profileId: String, key: String) {
         aiManager.secureKeyStorage.saveProfileKey(profileId, key)
+        if (profileId == NotebookPreferences.MAIN_GEMINI_PROFILE_ID) {
+            aiManager.secureKeyStorage.saveApiKey(AiProviderType.GEMINI, key)
+        }
         _dialogsAndMessages.value = _dialogsAndMessages.value.copy(
-            infoMessage = "API key saved for profile."
+            infoMessage = "API key saved."
         )
     }
 
     fun removeProfileApiKey(profileId: String) {
         aiManager.secureKeyStorage.removeProfileKey(profileId)
+        if (profileId == NotebookPreferences.MAIN_GEMINI_PROFILE_ID) {
+            aiManager.secureKeyStorage.removeApiKey(AiProviderType.GEMINI)
+        }
         _dialogsAndMessages.value = _dialogsAndMessages.value.copy(
-            infoMessage = "API key removed for profile."
+            infoMessage = "API key removed."
         )
     }
 
     fun getMaskedProfileKey(profile: ApiProfile): String {
-        return aiManager.secureKeyStorage.getMaskedProfileKey(profile.id, profile.provider)
+        return aiManager.secureKeyStorage.getMaskedProfileKey(profile.id, AiProviderType.GEMINI)
     }
 
     fun testProfile(profile: ApiProfile, task: AiTask = AiTask.TRANSCRIPTION, onResult: (Result<String>) -> Unit) {
@@ -1192,6 +1394,7 @@ class VoiceNoteViewModel(
                         infoMessage = "Voice note saved. Transcribing with ${provider.displayName}..."
                     )
                     viewModelScope.launch {
+                        var completedTranscript: String? = null
                         transcriptionMutex.withLock {
                             try {
                                 val aiResult = aiManager.transcribeAudio(
@@ -1205,11 +1408,11 @@ class VoiceNoteViewModel(
                                 if (aiResult.isSuccess) {
                                     val transcript = aiResult.getOrThrow()
                                     repository.updateTranscription(note.id, transcript)
-                                    applyTitleAndReminders(note, transcript)
                                     _dialogsAndMessages.value = _dialogsAndMessages.value.copy(
                                         aiTranscribingNoteId = null,
                                         infoMessage = "AI transcription completed (${format.displayName})"
                                     )
+                                    completedTranscript = transcript
                                 } else {
                                     // Fallback to local Whisper if model is available
                                     val whisperStatus = audioTranscriber.getModelStatus()
@@ -1223,11 +1426,11 @@ class VoiceNoteViewModel(
                                         val whisperText = whisperResult.getOrNull()?.trim()
                                         if (whisperResult.isSuccess && !whisperText.isNullOrBlank()) {
                                             repository.updateTranscription(note.id, whisperText)
-                                            applyTitleAndReminders(note, whisperText)
                                             _dialogsAndMessages.value = _dialogsAndMessages.value.copy(
                                                 transcribingNoteId = null,
                                                 infoMessage = "Transcribed with local Whisper"
                                             )
+                                            completedTranscript = whisperText
                                         } else {
                                             _dialogsAndMessages.value = _dialogsAndMessages.value.copy(
                                                 transcribingNoteId = null,
@@ -1248,6 +1451,7 @@ class VoiceNoteViewModel(
                                 )
                             }
                         }
+                        completedTranscript?.let { applyTitleAndReminders(note, it) }
                     }
                 } else {
                     // Full AI Mode is OFF: Transcribe locally with Whisper
@@ -1358,6 +1562,7 @@ class VoiceNoteViewModel(
                     infoMessage = "Transcribing with ${provider.displayName} (${format.displayName})..."
                 )
                 viewModelScope.launch {
+                    var completedTranscript: String? = null
                     transcriptionMutex.withLock {
                         try {
                             val aiResult = aiManager.transcribeAudio(
@@ -1371,11 +1576,11 @@ class VoiceNoteViewModel(
                             if (aiResult.isSuccess) {
                                 val transcript = aiResult.getOrThrow()
                                 repository.updateTranscription(note.id, transcript)
-                                applyTitleAndReminders(note, transcript)
                                 _dialogsAndMessages.value = _dialogsAndMessages.value.copy(
                                     aiTranscribingNoteId = null,
                                     infoMessage = "AI transcription completed (${format.displayName})"
                                 )
+                                completedTranscript = transcript
                             } else {
                                 val errDetail = (aiResult.exceptionOrNull()?.message ?: "Unknown error").trimEnd('.')
                                 _dialogsAndMessages.value = _dialogsAndMessages.value.copy(
@@ -1390,6 +1595,7 @@ class VoiceNoteViewModel(
                             )
                         }
                     }
+                    completedTranscript?.let { applyTitleAndReminders(note, it) }
                 }
             }
         }
@@ -1819,6 +2025,7 @@ class VoiceNoteViewModel(
         )
 
         viewModelScope.launch {
+            var completedTranscript: String? = null
             transcriptionMutex.withLock {
                 try {
                     val result = aiManager.transcribeAudio(
@@ -1832,11 +2039,11 @@ class VoiceNoteViewModel(
                     if (result.isSuccess) {
                         val transcript = result.getOrThrow()
                         repository.updateTranscription(note.id, transcript)
-                        applyTitleAndReminders(note, transcript)
                         _dialogsAndMessages.value = _dialogsAndMessages.value.copy(
                             aiTranscribingNoteId = null,
                             infoMessage = "AI transcription completed (${format.displayName})"
                         )
+                        completedTranscript = transcript
                     } else {
                         val err = result.exceptionOrNull()?.message ?: "Unknown error"
                         _dialogsAndMessages.value = _dialogsAndMessages.value.copy(
@@ -1851,6 +2058,7 @@ class VoiceNoteViewModel(
                     )
                 }
             }
+            completedTranscript?.let { applyTitleAndReminders(note, it) }
         }
     }
 

@@ -139,8 +139,9 @@ class SoundEffectsManager(private val context: Context) {
             val afd = context.resources.openRawResourceFd(R.raw.whatsapp_voice_note_start) ?: return false
             val mp = MediaPlayer()
             mp.setAudioAttributes(sonificationAttributes)
-            mp.setDataSource(afd.fileDescriptor, afd.startOffset, afd.length)
-            afd.close()
+            afd.use { descriptor ->
+                mp.setDataSource(descriptor.fileDescriptor, descriptor.startOffset, descriptor.length)
+            }
             mp.setVolume(1.0f, 1.0f)
             mp.setOnCompletionListener { player ->
                 try {

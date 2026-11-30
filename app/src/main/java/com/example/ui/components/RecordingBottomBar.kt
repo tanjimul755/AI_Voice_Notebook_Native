@@ -34,6 +34,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
@@ -371,25 +372,34 @@ fun RecordingBottomBar(
             0f
         } else {
             val dbfs = 20.0 * log10(amplitude.toDouble().coerceAtLeast(1.0) / 32767.0)
-            // Map typical speech (-52 dBFS quiet .. -4 dBFS loud) to 0.0..1.0
-            ((dbfs - (-52.0)) / 48.0).toFloat().coerceIn(0f, 1f)
+            // Map typical speech (-58 dBFS quiet .. -4 dBFS loud) to 0.0..1.0
+            ((dbfs - (-58.0)) / 54.0).toFloat().coerceIn(0f, 1f)
         }
     }
     val smoothedDb by animateFloatAsState(
         targetValue = normalizedDb,
-        animationSpec = tween(durationMillis = 85, easing = FastOutSlowInEasing),
+        animationSpec = tween(durationMillis = 70, easing = FastOutSlowInEasing),
         label = "decibelLevel"
     )
 
     val infiniteTransition = rememberInfiniteTransition(label = "micPulse")
     val idleBreathing by infiniteTransition.animateFloat(
-        initialValue = 0.96f,
-        targetValue = 1.04f,
+        initialValue = 0.94f,
+        targetValue = 1.06f,
         animationSpec = infiniteRepeatable(
-            animation = tween(700, easing = FastOutSlowInEasing),
+            animation = tween(650, easing = FastOutSlowInEasing),
             repeatMode = RepeatMode.Reverse
         ),
         label = "breathingGlow"
+    )
+    val auraShimmer by infiniteTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(280, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "auraShimmer"
     )
     val dotPulseAlpha by infiniteTransition.animateFloat(
         initialValue = 1f,
@@ -635,27 +645,28 @@ fun RecordingBottomBar(
                         },
                     contentAlignment = Alignment.Center
                 ) {
-                    // Decibel-reactive luminous red aura (soft feathered glow, no hard ring)
+                    // Decibel- & frequency-reactive luminous red aura (requiredSize escapes 64dp parent bounds)
                     if (micIsRed) {
-                        val pressBase = if (isHolding) 0.28f else 0.18f
-                        val auraEnergy = (pressBase + smoothedDb * 0.72f).coerceIn(0f, 1f)
+                        val pressBase = if (isHolding) 0.34f else 0.22f
+                        val shimmerBoost = smoothedDb * (0.10f * auraShimmer)
+                        val auraEnergy = (pressBase + smoothedDb * 0.66f + shimmerBoost).coerceIn(0f, 1f)
                         val buttonRadiusPx = with(density) { (micIdleDiameterDp / 2f).toPx() * micScale }
 
                         Canvas(
-                            modifier = Modifier.size(230.dp)
+                            modifier = Modifier.requiredSize(240.dp)
                         ) {
-                            val maxSpreadRadius = (buttonRadiusPx + (24f + 56f * auraEnergy) * density.density)
+                            val maxSpreadRadius = (buttonRadiusPx + (20f + 56f * auraEnergy) * density.density)
                                 .coerceAtMost(size.minDimension / 2f) * idleBreathing
 
-                            // Soft ambient outer bloom — smooth continuous falloff with zero ring/stroke
+                            // Soft ambient outer bloom — smooth continuous falloff extending well beyond button edge
                             drawCircle(
                                 brush = Brush.radialGradient(
                                     colorStops = arrayOf(
-                                        0.0f to Color(0xFFFF1A1A).copy(alpha = (0.58f + 0.34f * smoothedDb).coerceIn(0f, 0.92f)),
-                                        0.28f to Color(0xFFFF1212).copy(alpha = (0.44f + 0.36f * smoothedDb).coerceIn(0f, 0.80f)),
-                                        0.50f to Color(0xFFFF0808).copy(alpha = (0.24f + 0.28f * smoothedDb).coerceIn(0f, 0.52f)),
-                                        0.72f to Color(0xFFFF0808).copy(alpha = (0.09f + 0.14f * smoothedDb).coerceIn(0f, 0.24f)),
-                                        0.88f to Color(0xFFFF0808).copy(alpha = (0.02f + 0.05f * smoothedDb).coerceIn(0f, 0.08f)),
+                                        0.0f to Color(0xFFFF2424).copy(alpha = (0.72f + 0.24f * smoothedDb).coerceIn(0f, 0.96f)),
+                                        0.38f to Color(0xFFFF1414).copy(alpha = (0.56f + 0.30f * smoothedDb).coerceIn(0f, 0.86f)),
+                                        0.58f to Color(0xFFFF0808).copy(alpha = (0.34f + 0.30f * smoothedDb).coerceIn(0f, 0.64f)),
+                                        0.76f to Color(0xFFFF0808).copy(alpha = (0.14f + 0.18f * smoothedDb).coerceIn(0f, 0.32f)),
+                                        0.90f to Color(0xFFFF0808).copy(alpha = (0.04f + 0.06f * smoothedDb).coerceIn(0f, 0.10f)),
                                         1.0f to Color.Transparent
                                     ),
                                     center = center,
@@ -664,14 +675,14 @@ fun RecordingBottomBar(
                                 radius = maxSpreadRadius
                             )
 
-                            // Warm inner backlight hugging the button edge, intensifying on vocal peaks
-                            val innerGlowRadius = (buttonRadiusPx + (10f + 22f * smoothedDb) * density.density)
+                            // Brighter vocal-core glow hugging the mic button perimeter
+                            val innerGlowRadius = (buttonRadiusPx + (12f + 26f * auraEnergy) * density.density)
                                 .coerceAtMost(maxSpreadRadius)
                             drawCircle(
                                 brush = Brush.radialGradient(
                                     colorStops = arrayOf(
-                                        0.0f to Color(0xFFFF3838).copy(alpha = (0.45f + 0.40f * smoothedDb).coerceIn(0f, 0.85f)),
-                                        0.55f to Color(0xFFFF1414).copy(alpha = (0.22f + 0.30f * smoothedDb).coerceIn(0f, 0.52f)),
+                                        0.0f to Color(0xFFFF4D4D).copy(alpha = (0.55f + 0.35f * smoothedDb).coerceIn(0f, 0.90f)),
+                                        0.62f to Color(0xFFFF1A1A).copy(alpha = (0.28f + 0.32f * smoothedDb).coerceIn(0f, 0.60f)),
                                         1.0f to Color.Transparent
                                     ),
                                     center = center,
@@ -707,7 +718,7 @@ fun RecordingBottomBar(
                             isDark -> MaterialTheme.colorScheme.surfaceContainerHighest
                             else -> Color.White
                         },
-                        shadowElevation = if (micIsRed) (12f + 12f * smoothedDb).dp else 9.dp
+                        shadowElevation = if (micIsRed) 2.dp else 9.dp
                     ) {
                         Box(contentAlignment = Alignment.Center) {
                             Icon(

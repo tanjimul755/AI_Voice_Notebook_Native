@@ -22,6 +22,9 @@ class AiUsageTracker(context: Context) {
     private val _usageFlow = MutableStateFlow(loadAllUsage())
     val usageFlow: StateFlow<Map<String, AiUsageRecord>> = _usageFlow.asStateFlow()
 
+    private val _profileUsageVersion = MutableStateFlow(0L)
+    val profileUsageVersion: StateFlow<Long> = _profileUsageVersion.asStateFlow()
+
     @Synchronized
     fun recordSuccess(
         task: AiTask,
@@ -76,7 +79,9 @@ class AiUsageTracker(context: Context) {
             .putLong("${pKey}_period_requests", curPeriodRequests + 1)
             .putLong("${pKey}_period_tokens", curPeriodTokens + totalTokens)
             .putLong("${pKey}_period_audio_ms", curPeriodAudioMs + audioDurationMs)
+            .remove("${pKey}_last_quota_blocked_at")
             .apply()
+        _profileUsageVersion.value = _profileUsageVersion.value + 1
     }
 
     @Synchronized
@@ -125,6 +130,18 @@ class AiUsageTracker(context: Context) {
                 .putInt("${pKey}_period_failure", curPeriodFail + 1)
                 .apply()
         }
+        _profileUsageVersion.value = _profileUsageVersion.value + 1
+    }
+
+    fun getLastQuotaBlockedAt(profileId: String): Long {
+        return prefs.getLong("profile_${profileId}_last_quota_blocked_at", 0L)
+    }
+
+    fun isRateLimitCooldownOnly(profile: com.example.ai.model.ApiProfile): Boolean {
+        val status = getProfileQuotaStatus(profile)
+        if (!status.isQuotaExhausted) return false
+        val limit = status.limit
+        return limit == null || status.consumed < limit
     }
 
     /**
@@ -278,6 +295,7 @@ class AiUsageTracker(context: Context) {
     fun resetAll() {
         prefs.edit().clear().apply()
         _usageFlow.value = loadAllUsage()
+        _profileUsageVersion.value = _profileUsageVersion.value + 1
     }
 
     @Synchronized
@@ -297,6 +315,7 @@ class AiUsageTracker(context: Context) {
             .remove("${pKey}_last_quota_blocked_at")
             .remove("${pKey}_period_start")
             .apply()
+        _profileUsageVersion.value = _profileUsageVersion.value + 1
     }
 
     private fun saveUsage(record: AiUsageRecord) {

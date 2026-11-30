@@ -52,6 +52,7 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -90,7 +91,14 @@ fun VoiceNotebookScreen(
     val context = LocalContext.current
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
-    val listState = rememberLazyListState()
+    val notesListState = rememberLazyListState()
+    val archivesListState = rememberLazyListState()
+    val remindersListState = rememberLazyListState()
+    val activeListState = when (uiState.selectedTab) {
+        BottomTab.NOTES -> notesListState
+        BottomTab.ARCHIVES -> archivesListState
+        BottomTab.REMINDERS -> remindersListState
+    }
 
     var isSearchExpanded by remember { mutableStateOf(false) }
     var hasPermissionDenied by remember { mutableStateOf(false) }
@@ -171,7 +179,10 @@ fun VoiceNotebookScreen(
     // Auto-scroll to newly created note without requiring manual scrolling
     LaunchedEffect(uiState.newlyCreatedNoteId) {
         uiState.newlyCreatedNoteId?.let {
-            listState.animateScrollToItem(0)
+            notesListState.animateScrollToItem(0)
+            if (uiState.selectedTab != BottomTab.NOTES) {
+                activeListState.animateScrollToItem(0)
+            }
             viewModel.clearNewlyCreatedNoteId()
         }
     }
@@ -397,47 +408,49 @@ fun VoiceNotebookScreen(
                     }
                 }
             } else {
-                // Notes List
-                LazyColumn(
-                    state = listState,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .testTag("notes_lazy_column"),
-                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 28.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    items(
-                        items = uiState.notes,
-                        key = { it.id }
-                    ) { note ->
-                        val isCurrent = uiState.playbackState.currentNoteId == note.id
-                        NoteItemCard(
-                            note = note,
-                            isCurrentPlaying = isCurrent,
-                            isPlaying = isCurrent && uiState.playbackState.isPlaying,
-                            currentPositionMs = if (isCurrent) uiState.playbackState.currentPositionMs else 0L,
-                            playbackDurationMs = if (isCurrent) uiState.playbackState.durationMs else note.durationMs,
-                            isTranscribing = uiState.transcribingNoteId == note.id,
-                            isAiTranscribing = uiState.aiTranscribingNoteId == note.id,
-                            transcriptionMode = uiState.settings.transcriptionMode,
-                            fullAiMode = uiState.settings.fullAiMode,
-                            onTogglePlay = { viewModel.togglePlayNote(note) },
-                            onSeek = { seekPos -> viewModel.seekPlayback(seekPos) },
-                            onToggleStar = { viewModel.toggleStarred(note) },
-                            onToggleArchive = { viewModel.toggleArchived(note) },
-                            onEditTitle = { viewModel.promptEditTitle(note) },
-                            onDelete = { viewModel.promptDeleteNote(note) },
-                            onTranscribe = { viewModel.startTranscribe(note) },
-                            onAiTranscribe = { viewModel.startAiTranscribe(note) },
-                            onFormatTranscript = { viewModel.promptFormatTranscript(note) },
-                            onEditReminder = { viewModel.promptEditReminder(note) },
-                            onSaveTranscriptionEdit = { newTranscript ->
-                                viewModel.editNoteTranscription(note.id, newTranscript)
-                            },
-                            onUndoTranscriptionEdit = {
-                                viewModel.undoNoteTranscription(note.id)
-                            }
-                        )
+                // Notes List (keyed by tab so LazyListState never cross-matches keys across tabs)
+                key(uiState.selectedTab) {
+                    LazyColumn(
+                        state = activeListState,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .testTag("notes_lazy_column"),
+                        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 28.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        items(
+                            items = uiState.notes,
+                            key = { it.id }
+                        ) { note ->
+                            val isCurrent = uiState.playbackState.currentNoteId == note.id
+                            NoteItemCard(
+                                note = note,
+                                isCurrentPlaying = isCurrent,
+                                isPlaying = isCurrent && uiState.playbackState.isPlaying,
+                                currentPositionMs = if (isCurrent) uiState.playbackState.currentPositionMs else 0L,
+                                playbackDurationMs = if (isCurrent) uiState.playbackState.durationMs else note.durationMs,
+                                isTranscribing = uiState.transcribingNoteId == note.id,
+                                isAiTranscribing = uiState.aiTranscribingNoteId == note.id,
+                                transcriptionMode = uiState.settings.transcriptionMode,
+                                fullAiMode = uiState.settings.fullAiMode,
+                                onTogglePlay = { viewModel.togglePlayNote(note) },
+                                onSeek = { seekPos -> viewModel.seekPlayback(seekPos) },
+                                onToggleStar = { viewModel.toggleStarred(note) },
+                                onToggleArchive = { viewModel.toggleArchived(note) },
+                                onEditTitle = { viewModel.promptEditTitle(note) },
+                                onDelete = { viewModel.promptDeleteNote(note) },
+                                onTranscribe = { viewModel.startTranscribe(note) },
+                                onAiTranscribe = { viewModel.startAiTranscribe(note) },
+                                onFormatTranscript = { viewModel.promptFormatTranscript(note) },
+                                onEditReminder = { viewModel.promptEditReminder(note) },
+                                onSaveTranscriptionEdit = { newTranscript ->
+                                    viewModel.editNoteTranscription(note.id, newTranscript)
+                                },
+                                onUndoTranscriptionEdit = {
+                                    viewModel.undoNoteTranscription(note.id)
+                                }
+                            )
+                        }
                     }
                 }
             }
@@ -565,13 +578,14 @@ fun VoiceNotebookScreen(
             getMaskedProfileKey = { viewModel.getMaskedProfileKey(it) },
             onSaveApiKey = { provider, key -> viewModel.saveApiKey(provider, key) },
             onRemoveApiKey = { provider -> viewModel.removeApiKey(provider) },
+            onTestAndSaveMainKey = { key, model, onResult -> viewModel.testAndSaveMainGeminiKey(key, model, onResult) },
+            onTestAndAddGeminiProfile = { name, key, model, onResult -> viewModel.testAndAddGeminiProfile(name, key, model, onResult) },
+            onTestAndUpdateBackupProfile = { profile, name, key, onResult -> viewModel.testAndUpdateBackupGeminiProfile(profile, name, key, onResult) },
             onSaveProfile = { profile, key -> viewModel.saveProfile(profile, key) },
             onDeleteProfile = { viewModel.deleteProfile(it) },
             onTestProfile = { profile, onResult -> viewModel.testProfile(profile, onResult = onResult) },
-            onTestConnection = { config, onResult -> viewModel.testAiConfig(config, onResult) },
             onResetUsage = { viewModel.resetAiUsage() },
             onFullAiModeChange = { viewModel.setFullAiMode(it) },
-            onTaskConfigChange = { viewModel.updateTaskAiConfig(it) },
             onTranscriptionModeChange = { viewModel.setTranscriptionMode(it) },
             onMicInputModeChange = { viewModel.setMicInputMode(it) },
             onAutoTitleChange = { viewModel.setAutoTitleGeneration(it) },

@@ -2,11 +2,6 @@ package com.example.data
 
 import android.content.Context
 import android.content.SharedPreferences
-import com.example.transcription.GeminiTranscriptionFormat
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
-
 import com.example.ai.model.AiProviderType
 import com.example.ai.model.AiTask
 import com.example.ai.model.ApiProfile
@@ -14,6 +9,10 @@ import com.example.ai.model.ProfileQuotaConfig
 import com.example.ai.model.QuotaResetPeriod
 import com.example.ai.model.QuotaUnit
 import com.example.ai.model.TaskAiConfig
+import com.example.transcription.GeminiTranscriptionFormat
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -24,7 +23,7 @@ enum class TranscriptionMode(val id: String, val title: String, val description:
     AUTO_SELECT(
         "auto_select",
         "Auto-select",
-        "Uses local Whisper first; falls back to Gemini cloud AI if needed or unavailable."
+        "Uses Gemini cloud AI when enabled, with local Whisper as offline backup."
     ),
     LOCAL_ONLY(
         "local_only",
@@ -98,17 +97,9 @@ class NotebookPreferences(context: Context) {
         val mode = if (savedModeId != null) {
             TranscriptionMode.values().find { it.id == savedModeId } ?: TranscriptionMode.AUTO_SELECT
         } else {
-            // Safe migration from older explicit settings
-            if (!prefs.getBoolean(KEY_CLOUD_AI_ENABLED, true)) {
-                TranscriptionMode.LOCAL_ONLY
-            } else if (prefs.getBoolean(KEY_AUTO_FALLBACK, false)) {
-                TranscriptionMode.AUTO_SELECT
-            } else {
-                TranscriptionMode.AUTO_SELECT
-            }
+            TranscriptionMode.AUTO_SELECT
         }
 
-        // Enable automatic reminder scheduling by default for users who have not explicitly configured it
         val autoScheduling = if (prefs.contains(KEY_AUTO_REMINDER_SCHEDULING)) {
             prefs.getBoolean(KEY_AUTO_REMINDER_SCHEDULING, true)
         } else {
@@ -154,9 +145,23 @@ class NotebookPreferences(context: Context) {
         return try {
             val array = JSONArray(jsonString)
             val list = mutableListOf<ApiProfile>()
+            var migrated = false
             for (i in 0 until array.length()) {
                 val obj = array.getJSONObject(i)
+                val rawProvider = obj.optString("provider", AiProviderType.GEMINI.id)
+                val rawId = obj.optString("id", "")
+                // Remove legacy OpenAI-compatible profiles during Gemini-only migration
+                if (rawProvider == "openai_compatible" || rawId == "default_openai") {
+                    migrated = true
+                    continue
+                }
+                val rawEndpoint = obj.optString("customEndpoint", "")
+                val rawModel = obj.optString("model", DEFAULT_GEMINI_MODEL)
+                val rawName = obj.optString("name", "")
                 val p = parseProfileJson(obj)
+                if (p.model != rawModel || p.customEndpoint != rawEndpoint || p.name != rawName) {
+                    migrated = true
+                }
                 list.add(p)
             }
             if (list.isEmpty()) {
@@ -164,6 +169,14 @@ class NotebookPreferences(context: Context) {
                 saveProfilesInternal(defaults)
                 defaults
             } else {
+                // Ensure the Main Gemini API profile is always present at index 0
+                if (list.none { it.id == MAIN_GEMINI_PROFILE_ID }) {
+                    list.add(0, createDefaultProfiles().first())
+                    migrated = true
+                }
+                if (migrated) {
+                    saveProfilesInternal(list)
+                }
                 list
             }
         } catch (e: Exception) {
@@ -178,21 +191,43 @@ class NotebookPreferences(context: Context) {
     }
 
     fun saveProfile(profile: ApiProfile) {
+        val sanitizedProfile = profile.copy(
+            provider = AiProviderType.GEMINI,
+            model = if (isDeprecatedGeminiModel(profile.model)) DEFAULT_GEMINI_MODEL else profile.model.trim(),
+            customEndpoint = sanitizeGeminiEndpoint(profile.customEndpoint)
+        )
         val current = getAllProfiles().toMutableList()
-        val index = current.indexOfFirst { it.id == profile.id }
+        val index = current.indexOfFirst { it.id == sanitizedProfile.id }
         if (index >= 0) {
-            current[index] = profile
+            current[index] = sanitizedProfile
         } else {
-            current.add(profile)
+            current.add(sanitizedProfile)
         }
         saveProfilesInternal(current)
         _settings.value = _settings.value.copy(apiProfiles = current)
     }
 
     fun deleteProfile(profileId: String) {
+        if (profileId == MAIN_GEMINI_PROFILE_ID) return
         val current = getAllProfiles().filter { it.id != profileId }
         saveProfilesInternal(current)
         _settings.value = _settings.value.copy(apiProfiles = current)
+
+        // Reset any task that had this deleted profile selected back to Main Gemini API
+        listOf(
+            _settings.value.transcriptionAiConfig,
+            _settings.value.reminderAiConfig,
+            _settings.value.formattingAiConfig
+        ).forEach { cfg ->
+            if (cfg.preferredProfileId == profileId || cfg.fallbackProfileIds.contains(profileId)) {
+                setTaskConfig(
+                    cfg.copy(
+                        preferredProfileId = if (cfg.preferredProfileId == profileId) MAIN_GEMINI_PROFILE_ID else cfg.preferredProfileId,
+                        fallbackProfileIds = cfg.fallbackProfileIds.filter { it != profileId }
+                    )
+                )
+            }
+        }
     }
 
     private fun saveProfilesInternal(profiles: List<ApiProfile>) {
@@ -201,7 +236,7 @@ class NotebookPreferences(context: Context) {
             val obj = JSONObject().apply {
                 put("id", p.id)
                 put("name", p.name)
-                put("provider", p.provider.id)
+                put("provider", AiProviderType.GEMINI.id)
                 put("model", p.model)
                 put("customEndpoint", p.customEndpoint)
                 put("isEnabled", p.isEnabled)
@@ -221,12 +256,21 @@ class NotebookPreferences(context: Context) {
 
     private fun parseProfileJson(obj: JSONObject): ApiProfile {
         val id = obj.optString("id", java.util.UUID.randomUUID().toString())
-        val name = obj.optString("name", "Unnamed Profile")
-        val providerId = obj.optString("provider", AiProviderType.GEMINI.id)
-        val provider = AiProviderType.values().find { it.id == providerId } ?: AiProviderType.GEMINI
-        val model = obj.optString("model", "gemini-3.5-flash")
-        val customEndpoint = obj.optString("customEndpoint", "")
-        val isEnabled = obj.optBoolean("isEnabled", true)
+        val rawName = obj.optString("name", "Gemini API")
+        val name = if (id == MAIN_GEMINI_PROFILE_ID && rawName == "Google Gemini Primary") {
+            "Main Gemini API"
+        } else {
+            rawName
+        }
+        val rawModel = obj.optString("model", DEFAULT_GEMINI_MODEL)
+        val model = if (isDeprecatedGeminiModel(rawModel)) {
+            DEFAULT_GEMINI_MODEL
+        } else {
+            rawModel.trim()
+        }
+        val rawEndpoint = obj.optString("customEndpoint", "")
+        val customEndpoint = sanitizeGeminiEndpoint(rawEndpoint)
+        val isEnabled = if (id == MAIN_GEMINI_PROFILE_ID) true else obj.optBoolean("isEnabled", true)
 
         val quotaObj = obj.optJSONObject("quotaConfig")
         val quotaConfig = if (quotaObj != null) {
@@ -234,9 +278,12 @@ class NotebookPreferences(context: Context) {
             val unit = QuotaUnit.values().find { it.id == unitId } ?: QuotaUnit.REQUESTS
             val periodId = quotaObj.optString("resetPeriod", QuotaResetPeriod.DAILY.id)
             val period = QuotaResetPeriod.values().find { it.id == periodId } ?: QuotaResetPeriod.DAILY
+            // Clear legacy hard-coded 1500 limit on default_gemini so real API quota governs failover
+            val hasLimit = if (id == MAIN_GEMINI_PROFILE_ID) false else quotaObj.optBoolean("hasManualLimit", false)
+            val limitVal = if (id == MAIN_GEMINI_PROFILE_ID) 0L else quotaObj.optLong("limit", 0L)
             ProfileQuotaConfig(
-                hasManualLimit = quotaObj.optBoolean("hasManualLimit", false),
-                limit = quotaObj.optLong("limit", 0L),
+                hasManualLimit = hasLimit,
+                limit = limitVal,
                 unit = unit,
                 resetPeriod = period,
                 periodStartTimestampMs = quotaObj.optLong("periodStartTimestampMs", System.currentTimeMillis())
@@ -248,7 +295,7 @@ class NotebookPreferences(context: Context) {
         return ApiProfile(
             id = id,
             name = name,
-            provider = provider,
+            provider = AiProviderType.GEMINI,
             model = model,
             customEndpoint = customEndpoint,
             isEnabled = isEnabled,
@@ -259,31 +306,17 @@ class NotebookPreferences(context: Context) {
     private fun createDefaultProfiles(): List<ApiProfile> {
         return listOf(
             ApiProfile(
-                id = "default_gemini",
-                name = "Google Gemini Primary",
+                id = MAIN_GEMINI_PROFILE_ID,
+                name = "Main Gemini API",
                 provider = AiProviderType.GEMINI,
-                model = "gemini-3.5-flash",
-                customEndpoint = "",
-                isEnabled = true,
-                quotaConfig = ProfileQuotaConfig(
-                    hasManualLimit = true,
-                    limit = 1500L,
-                    unit = QuotaUnit.REQUESTS,
-                    resetPeriod = QuotaResetPeriod.DAILY
-                )
-            ),
-            ApiProfile(
-                id = "default_openai",
-                name = "OpenAI / Compatible",
-                provider = AiProviderType.OPENAI_COMPATIBLE,
-                model = "gpt-4o-mini",
+                model = DEFAULT_GEMINI_MODEL,
                 customEndpoint = "",
                 isEnabled = true,
                 quotaConfig = ProfileQuotaConfig(
                     hasManualLimit = false,
                     limit = 0L,
-                    unit = QuotaUnit.TOKENS,
-                    resetPeriod = QuotaResetPeriod.MONTHLY
+                    unit = QuotaUnit.REQUESTS,
+                    resetPeriod = QuotaResetPeriod.DAILY
                 )
             )
         )
@@ -291,23 +324,46 @@ class NotebookPreferences(context: Context) {
 
     private fun loadTaskConfig(task: AiTask, profiles: List<ApiProfile> = getAllProfiles()): TaskAiConfig {
         val prefix = "task_${task.id}"
-        val enabled = prefs.getBoolean("${prefix}_enabled", true)
-        val providerId = prefs.getString("${prefix}_provider", AiProviderType.GEMINI.id) ?: AiProviderType.GEMINI.id
-        val provider = AiProviderType.values().find { it.id == providerId } ?: AiProviderType.GEMINI
+        val enabled = true
+        val rawProvider = prefs.getString("${prefix}_provider", AiProviderType.GEMINI.id) ?: AiProviderType.GEMINI.id
+        val provider = AiProviderType.GEMINI
+
         val rawModel = prefs.getString("${prefix}_model", null)
-        val model = if (rawModel.isNullOrBlank()) {
-            TaskAiConfig.getDefaultModel(task, provider)
+        val model = if (rawModel.isNullOrBlank() || isDeprecatedGeminiModel(rawModel) || rawProvider != AiProviderType.GEMINI.id) {
+            if (rawModel != DEFAULT_GEMINI_MODEL) {
+                prefs.edit()
+                    .putString("${prefix}_provider", AiProviderType.GEMINI.id)
+                    .putString("${prefix}_model", DEFAULT_GEMINI_MODEL)
+                    .apply()
+            }
+            DEFAULT_GEMINI_MODEL
         } else {
-            rawModel
+            rawModel.trim()
         }
-        val endpoint = prefs.getString("${prefix}_endpoint", "") ?: ""
+
+        val rawEndpoint = prefs.getString("${prefix}_endpoint", "") ?: ""
+        val endpoint = sanitizeGeminiEndpoint(rawEndpoint)
+        if (endpoint != rawEndpoint) {
+            prefs.edit().putString("${prefix}_endpoint", endpoint).apply()
+        }
 
         val savedPreferredProfile = prefs.getString("${prefix}_preferred_profile", null)
-        val preferredProfileId = savedPreferredProfile ?: profiles.firstOrNull { it.provider == provider }?.id ?: "default_${provider.id}"
+        val preferredProfileId = if (savedPreferredProfile != null && profiles.any { it.id == savedPreferredProfile }) {
+            savedPreferredProfile
+        } else {
+            val fallbackId = profiles.firstOrNull { it.id == MAIN_GEMINI_PROFILE_ID }?.id
+                ?: profiles.firstOrNull()?.id
+                ?: MAIN_GEMINI_PROFILE_ID
+            if (savedPreferredProfile != null && savedPreferredProfile != fallbackId) {
+                prefs.edit().putString("${prefix}_preferred_profile", fallbackId).apply()
+            }
+            fallbackId
+        }
 
         val fallbacksStr = prefs.getString("${prefix}_fallback_profiles", "") ?: ""
+        val validIds = profiles.map { it.id }.toSet()
         val fallbackProfileIds = if (fallbacksStr.isNotBlank()) {
-            fallbacksStr.split(",").filter { it.isNotBlank() }
+            fallbacksStr.split(",").filter { it.isNotBlank() && validIds.contains(it) && it != preferredProfileId }
         } else {
             profiles.filter { it.id != preferredProfileId }.map { it.id }
         }
@@ -324,20 +380,26 @@ class NotebookPreferences(context: Context) {
     }
 
     fun setTaskConfig(config: TaskAiConfig) {
-        val prefix = "task_${config.task.id}"
+        val cleanModel = if (isDeprecatedGeminiModel(config.model)) DEFAULT_GEMINI_MODEL else config.model.trim()
+        val sanitizedConfig = config.copy(
+            provider = AiProviderType.GEMINI,
+            model = cleanModel,
+            customEndpoint = sanitizeGeminiEndpoint(config.customEndpoint)
+        )
+        val prefix = "task_${sanitizedConfig.task.id}"
         prefs.edit()
-            .putBoolean("${prefix}_enabled", config.enabled)
-            .putString("${prefix}_provider", config.provider.id)
-            .putString("${prefix}_model", config.model)
-            .putString("${prefix}_endpoint", config.customEndpoint)
-            .putString("${prefix}_preferred_profile", config.preferredProfileId ?: "")
-            .putString("${prefix}_fallback_profiles", config.fallbackProfileIds.joinToString(","))
+            .putBoolean("${prefix}_enabled", sanitizedConfig.enabled)
+            .putString("${prefix}_provider", AiProviderType.GEMINI.id)
+            .putString("${prefix}_model", sanitizedConfig.model)
+            .putString("${prefix}_endpoint", sanitizedConfig.customEndpoint)
+            .putString("${prefix}_preferred_profile", sanitizedConfig.preferredProfileId ?: MAIN_GEMINI_PROFILE_ID)
+            .putString("${prefix}_fallback_profiles", sanitizedConfig.fallbackProfileIds.joinToString(","))
             .apply()
 
-        _settings.value = when (config.task) {
-            AiTask.TRANSCRIPTION -> _settings.value.copy(transcriptionAiConfig = config)
-            AiTask.REMINDER_INTERPRETATION -> _settings.value.copy(reminderAiConfig = config)
-            AiTask.TRANSCRIPT_FORMATTING -> _settings.value.copy(formattingAiConfig = config)
+        _settings.value = when (sanitizedConfig.task) {
+            AiTask.TRANSCRIPTION -> _settings.value.copy(transcriptionAiConfig = sanitizedConfig)
+            AiTask.REMINDER_INTERPRETATION -> _settings.value.copy(reminderAiConfig = sanitizedConfig)
+            AiTask.TRANSCRIPT_FORMATTING -> _settings.value.copy(formattingAiConfig = sanitizedConfig)
         }
     }
 
@@ -414,6 +476,39 @@ class NotebookPreferences(context: Context) {
     }
 
     companion object {
+        const val MAIN_GEMINI_PROFILE_ID = "default_gemini"
+        private const val DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+
+        private fun sanitizeGeminiEndpoint(endpoint: String): String {
+            val trimmed = endpoint.trim()
+            if (trimmed.isBlank()) return ""
+            val lower = trimmed.lowercase(java.util.Locale.ROOT)
+            val isLoopback = lower.startsWith("http://127.0.0.1") ||
+                lower.startsWith("https://127.0.0.1") ||
+                lower.startsWith("http://localhost") ||
+                lower.startsWith("https://localhost") ||
+                lower.startsWith("http://[::1]")
+            val isGoogleApi = lower.contains("googleapis.com")
+            return if (isLoopback || isGoogleApi) trimmed else ""
+        }
+
+        private fun isDeprecatedGeminiModel(model: String): Boolean {
+            val trimmed = model.trim()
+            return trimmed.isEmpty() ||
+                trimmed.equals("gemini-3.8-flash", ignoreCase = true) ||
+                trimmed.equals("gemini-3.7-flash", ignoreCase = true) ||
+                trimmed.equals("gemini-3.6-flash", ignoreCase = true) ||
+                trimmed.equals("gemini-3.5-flash", ignoreCase = true) ||
+                trimmed.equals("gemini-2.5-flash", ignoreCase = true) ||
+                trimmed.equals("gemini-2.5-flash-lite", ignoreCase = true) ||
+                trimmed.equals("gemini-2.0-flash", ignoreCase = true) ||
+                trimmed.equals("gemini-2.0-flash-lite", ignoreCase = true) ||
+                trimmed.equals("gemini-1.5-flash", ignoreCase = true) ||
+                trimmed.equals("gemini-1.5-pro", ignoreCase = true) ||
+                trimmed.equals("whisper-1", ignoreCase = true) ||
+                trimmed.startsWith("gpt-", ignoreCase = true)
+        }
+
         private const val PREFS_NAME = "ai_voice_notebook_prefs"
         private const val KEY_TRANSCRIPTION_MODE = "pref_transcription_mode"
         private const val KEY_AUTO_TITLE = "pref_auto_title"

@@ -1538,15 +1538,25 @@ class ExampleRobolectricTest {
             viewModel.uiState.collect {}
         }
 
+        suspend fun awaitState(predicate: (com.example.ui.NotebookUiState) -> Boolean) {
+            for (i in 1..50) {
+                org.robolectric.shadows.ShadowLooper.idleMainLooper()
+                if (predicate(viewModel.uiState.value)) return
+                kotlinx.coroutines.delay(15)
+            }
+        }
+        awaitState { !it.isLoading }
+
         // Push button: UI shows Recording immediately, but microphone stays closed during start sound/vibration window
         viewModel.startPushToTalkRecording()
+        awaitState { it.recordingStatus is com.example.ui.RecordingStatus.Recording }
         assertTrue(viewModel.uiState.value.recordingStatus is com.example.ui.RecordingStatus.Recording)
         assertFalse("Microphone must not open immediately during start sound & haptic", mockRecorder.recording)
         assertEquals(0, micStartCount)
 
         // If released early (< 420ms), mic never opens and note is discarded cleanly
         viewModel.stopPushToTalkRecording(holdDurationMs = 150L)
-        kotlinx.coroutines.delay(500L)
+        org.robolectric.shadows.ShadowLooper.idleMainLooper(500, java.util.concurrent.TimeUnit.MILLISECONDS)
         assertFalse(mockRecorder.recording)
         assertEquals(0, micStartCount)
         assertEquals("Hold the button to record, release to save.", viewModel.currentInfoMessage)
@@ -1555,15 +1565,12 @@ class ExampleRobolectricTest {
         viewModel.clearInfoMessage()
         viewModel.startPushToTalkRecording()
         assertFalse("Mic still isolated at t=0", mockRecorder.recording)
-        for (i in 1..40) {
-            org.robolectric.shadows.ShadowLooper.idleMainLooper()
-            if (mockRecorder.recording) break
-            kotlinx.coroutines.delay(25)
-        }
+        org.robolectric.shadows.ShadowLooper.idleMainLooper(500, java.util.concurrent.TimeUnit.MILLISECONDS)
         assertTrue("Microphone should open once start sound/vibration completes", mockRecorder.recording)
         assertEquals(1, micStartCount)
 
         viewModel.cancelPushToTalkRecording()
+        org.robolectric.shadows.ShadowLooper.idleMainLooper()
         collectJob.cancel()
     }
 
