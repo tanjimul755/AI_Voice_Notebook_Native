@@ -23,7 +23,7 @@ import kotlin.math.sin
  * Uses the bundled WhatsApp Voice Note Start MP3 for recording start and
  * synthesized zero-latency PCM sound cues for secondary actions.
  */
-class SoundEffectsManager(private val context: Context) {
+open class SoundEffectsManager(private val context: Context) {
 
     private val executor = Executors.newSingleThreadExecutor()
 
@@ -103,6 +103,10 @@ class SoundEffectsManager(private val context: Context) {
 
     private val tabSelectPcmData: ShortArray by lazy {
         synthesizePurePop(freq = 920.0, durationMs = 12, amplitudeScale = 0.35)
+    }
+
+    private val reminderDetectedPcmData: ShortArray by lazy {
+        synthesizeReminderChime()
     }
 
     /**
@@ -232,6 +236,18 @@ class SoundEffectsManager(private val context: Context) {
     fun playTabSelectSound() {
         vibrateOneShot(durationMs = 10, amplitude = 55)
         enqueueSound(tabSelectPcmData)
+    }
+
+    /**
+     * Plays a bright ascending chime paired with a distinct double-pulse haptic vibration
+     * when a reminder intent is detected in a transcribed voice note.
+     */
+    open fun playReminderDetectedSound() {
+        vibrateWaveform(
+            timings = longArrayOf(0, 45, 55, 75),
+            amplitudes = intArrayOf(0, 185, 0, 255)
+        )
+        enqueueSound(reminderDetectedPcmData)
     }
 
     private fun enqueueSound(pcmData: ShortArray) {
@@ -423,6 +439,33 @@ class SoundEffectsManager(private val context: Context) {
                 result[i] = sampleVal.coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
             }
 
+            return result
+        }
+
+        private fun synthesizeReminderChime(): ShortArray {
+            val notes = listOf(
+                783.99 to 65,   // G5
+                987.77 to 65,   // B5
+                1174.66 to 135  // D6
+            )
+            val sampleCounts = notes.map { (SAMPLE_RATE * it.second / 1000.0).toInt().coerceAtLeast(1) }
+            val totalSamples = sampleCounts.sum()
+            val result = ShortArray(totalSamples)
+            var offset = 0
+            notes.forEachIndexed { noteIdx, (freq, _) ->
+                val count = sampleCounts[noteIdx]
+                val isLast = noteIdx == notes.lastIndex
+                for (i in 0 until count) {
+                    val t = i.toDouble() / SAMPLE_RATE
+                    val progress = i.toDouble() / count
+                    val attack = if (i < count * 0.08) i / (count * 0.08) else 1.0
+                    val decay = if (isLast) (1.0 - progress) * (1.0 - progress * 0.5) else envelope(i, count)
+                    val wave = 0.78 * sin(2.0 * PI * freq * t) + 0.22 * sin(2.0 * PI * freq * 2.0 * t)
+                    val sampleVal = (wave * MAX_AMPLITUDE * attack * decay).toInt()
+                    result[offset + i] = sampleVal.coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+                }
+                offset += count
+            }
             return result
         }
 

@@ -2,6 +2,7 @@ package com.example.ui
 
 import android.Manifest
 import android.content.pm.PackageManager
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
@@ -27,12 +28,16 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Archive
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.SelectAll
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.filled.Unarchive
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.CircularProgressIndicator
@@ -66,6 +71,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.ui.components.BatchDeleteConfirmationDialog
 import com.example.ui.components.DeleteConfirmationDialog
 import com.example.ui.components.EditTitleDialog
 import com.example.ui.components.FormatTranscriptDialog
@@ -202,6 +208,10 @@ fun VoiceNotebookScreen(
         }
     }
 
+    BackHandler(enabled = uiState.isSelectionMode) {
+        viewModel.clearSelection()
+    }
+
     Box(
         modifier = modifier
             .fillMaxSize()
@@ -216,75 +226,139 @@ fun VoiceNotebookScreen(
                 )
             },
             topBar = {
-                TopAppBar(
-                    title = {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Surface(
-                                shape = CircleShape,
-                                color = MaterialTheme.colorScheme.primaryContainer,
-                                modifier = Modifier.size(38.dp)
+                if (uiState.isSelectionMode) {
+                    val selectedNotes = uiState.notes.filter { it.id in uiState.selectedNoteIds }
+                    val shouldUnarchive = uiState.selectedTab == BottomTab.ARCHIVES ||
+                        (selectedNotes.isNotEmpty() && selectedNotes.all { it.isArchived })
+
+                    TopAppBar(
+                        navigationIcon = {
+                            IconButton(
+                                onClick = { viewModel.clearSelection() },
+                                modifier = Modifier.testTag("batch_close_selection_button")
                             ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    Icon(
-                                        imageVector = Icons.Default.GraphicEq,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                                        modifier = Modifier.size(22.dp)
+                                Icon(
+                                    imageVector = Icons.Default.Close,
+                                    contentDescription = "Exit selection mode"
+                                )
+                            }
+                        },
+                        title = {
+                            Text(
+                                text = "${uiState.selectedNoteIds.size} selected",
+                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                                modifier = Modifier.testTag("batch_selection_count_text")
+                            )
+                        },
+                        actions = {
+                            IconButton(
+                                onClick = { viewModel.toggleSelectAll(uiState.notes) },
+                                modifier = Modifier.testTag("batch_select_all_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.SelectAll,
+                                    contentDescription = "Select or deselect all notes"
+                                )
+                            }
+                            IconButton(
+                                onClick = { viewModel.batchSetArchived(!shouldUnarchive) },
+                                modifier = Modifier.testTag("batch_archive_button")
+                            ) {
+                                Icon(
+                                    imageVector = if (shouldUnarchive) Icons.Default.Unarchive else Icons.Default.Archive,
+                                    contentDescription = if (shouldUnarchive) "Unarchive selected notes" else "Archive selected notes"
+                                )
+                            }
+                            IconButton(
+                                onClick = { viewModel.promptBatchDeleteNotes() },
+                                modifier = Modifier.testTag("batch_delete_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Delete,
+                                    contentDescription = "Delete selected notes",
+                                    tint = MaterialTheme.colorScheme.error
+                                )
+                            }
+                        },
+                        colors = TopAppBarDefaults.topAppBarColors(
+                            containerColor = MaterialTheme.colorScheme.primaryContainer,
+                            titleContentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                            navigationIconContentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                            actionIconContentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                        ),
+                        modifier = Modifier.testTag("batch_selection_top_bar")
+                    )
+                } else {
+                    TopAppBar(
+                        title = {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Surface(
+                                    shape = CircleShape,
+                                    color = MaterialTheme.colorScheme.primaryContainer,
+                                    modifier = Modifier.size(38.dp)
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(
+                                            imageVector = Icons.Default.GraphicEq,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                            modifier = Modifier.size(22.dp)
+                                        )
+                                    }
+                                }
+                                Spacer(modifier = Modifier.width(12.dp))
+                                Column {
+                                    Text(
+                                        text = when (uiState.selectedTab) {
+                                            BottomTab.NOTES -> "AI Voice Notebook"
+                                            BottomTab.ARCHIVES -> "Archives"
+                                            BottomTab.REMINDERS -> "Reminders"
+                                        },
+                                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
+                                    )
+                                    val subtitleText = when (uiState.selectedTab) {
+                                        BottomTab.NOTES -> "${uiState.totalNotesCount} ${if (uiState.totalNotesCount == 1) "recording" else "recordings"}"
+                                        BottomTab.ARCHIVES -> "${uiState.archivedNotesCount} ${if (uiState.archivedNotesCount == 1) "archived note" else "archived notes"}"
+                                        BottomTab.REMINDERS -> "${uiState.activeRemindersCount} active ${if (uiState.activeRemindersCount == 1) "reminder" else "reminders"}"
+                                    }
+                                    Text(
+                                        text = subtitleText,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                 }
                             }
-                            Spacer(modifier = Modifier.width(12.dp))
-                            Column {
-                                Text(
-                                    text = when (uiState.selectedTab) {
-                                        BottomTab.NOTES -> "AI Voice Notebook"
-                                        BottomTab.ARCHIVES -> "Archives"
-                                        BottomTab.REMINDERS -> "Reminders"
-                                    },
-                                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
-                                )
-                                val subtitleText = when (uiState.selectedTab) {
-                                    BottomTab.NOTES -> "${uiState.totalNotesCount} ${if (uiState.totalNotesCount == 1) "recording" else "recordings"}"
-                                    BottomTab.ARCHIVES -> "${uiState.archivedNotesCount} ${if (uiState.archivedNotesCount == 1) "archived note" else "archived notes"}"
-                                    BottomTab.REMINDERS -> "${uiState.activeRemindersCount} active ${if (uiState.activeRemindersCount == 1) "reminder" else "reminders"}"
-                                }
-                                Text(
-                                    text = subtitleText,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                        actions = {
+                            IconButton(
+                                onClick = {
+                                    isSearchExpanded = !isSearchExpanded
+                                    if (!isSearchExpanded) {
+                                        viewModel.setSearchQuery("")
+                                    }
+                                },
+                                modifier = Modifier.testTag("search_toggle_button")
+                            ) {
+                                Icon(
+                                    imageVector = if (isSearchExpanded) Icons.Default.Close else Icons.Default.Search,
+                                    contentDescription = if (isSearchExpanded) "Close search" else "Search notes"
                                 )
                             }
-                        }
-                    },
-                    actions = {
-                        IconButton(
-                            onClick = {
-                                isSearchExpanded = !isSearchExpanded
-                                if (!isSearchExpanded) {
-                                    viewModel.setSearchQuery("")
-                                }
-                            },
-                            modifier = Modifier.testTag("search_toggle_button")
-                        ) {
-                            Icon(
-                                imageVector = if (isSearchExpanded) Icons.Default.Close else Icons.Default.Search,
-                                contentDescription = if (isSearchExpanded) "Close search" else "Search notes"
-                            )
-                        }
-                        IconButton(
-                            onClick = { viewModel.showSettingsDialog() },
-                            modifier = Modifier.testTag("settings_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Settings,
-                                contentDescription = "Open Settings"
-                            )
-                        }
-                    },
-                    colors = TopAppBarDefaults.topAppBarColors(
-                        containerColor = MaterialTheme.colorScheme.surface
+                            IconButton(
+                                onClick = { viewModel.showSettingsDialog() },
+                                modifier = Modifier.testTag("settings_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Settings,
+                                    contentDescription = "Open Settings"
+                                )
+                            }
+                        },
+                        colors = TopAppBarDefaults.topAppBarColors(
+                            containerColor = MaterialTheme.colorScheme.surface
+                        )
                     )
-                )
+                }
             },
             bottomBar = {
                 // Reserve exact height of the bottom tab bar so list items and snackbars stay cleanly above it
@@ -433,6 +507,10 @@ fun VoiceNotebookScreen(
                                 isAiTranscribing = uiState.aiTranscribingNoteId == note.id,
                                 transcriptionMode = uiState.settings.transcriptionMode,
                                 fullAiMode = uiState.settings.fullAiMode,
+                                isSelectionMode = uiState.isSelectionMode,
+                                isSelected = note.id in uiState.selectedNoteIds,
+                                onLongPress = { viewModel.startSelection(note) },
+                                onToggleSelect = { viewModel.toggleNoteSelection(note.id) },
                                 onTogglePlay = { viewModel.togglePlayNote(note) },
                                 onSeek = { seekPos -> viewModel.seekPlayback(seekPos) },
                                 onToggleStar = { viewModel.toggleStarred(note) },
@@ -507,6 +585,15 @@ fun VoiceNotebookScreen(
             noteTitle = note.title,
             onConfirm = { viewModel.confirmDeleteNote() },
             onDismiss = { viewModel.dismissDeleteDialog() }
+        )
+    }
+
+    // Batch Delete Confirmation Dialog
+    if (uiState.isBatchDeleteDialogVisible && uiState.selectedNoteIds.isNotEmpty()) {
+        BatchDeleteConfirmationDialog(
+            selectedCount = uiState.selectedNoteIds.size,
+            onConfirm = { viewModel.confirmBatchDeleteNotes() },
+            onDismiss = { viewModel.dismissBatchDeleteDialog() }
         )
     }
 

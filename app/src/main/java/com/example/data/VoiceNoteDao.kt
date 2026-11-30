@@ -43,6 +43,9 @@ interface VoiceNoteDao {
     @Query("DELETE FROM voice_notes WHERE id = :id")
     suspend fun deleteVoiceNoteById(id: Long)
 
+    @Query("DELETE FROM voice_notes WHERE id IN (:ids)")
+    suspend fun deleteVoiceNotesByIds(ids: List<Long>)
+
     @Query("DELETE FROM voice_notes")
     suspend fun deleteAllVoiceNotes()
 
@@ -60,6 +63,9 @@ interface VoiceNoteDao {
 
     @Query("UPDATE voice_notes SET isArchived = NOT isArchived WHERE id = :id")
     suspend fun toggleArchived(id: Long)
+
+    @Query("UPDATE voice_notes SET isArchived = :archived WHERE id IN (:ids)")
+    suspend fun setArchivedByIds(ids: List<Long>, archived: Boolean)
 
     @Query("UPDATE voice_notes SET reminderTimestamp = :reminderTimestamp WHERE id = :id")
     suspend fun updateReminder(id: Long, reminderTimestamp: Long?)

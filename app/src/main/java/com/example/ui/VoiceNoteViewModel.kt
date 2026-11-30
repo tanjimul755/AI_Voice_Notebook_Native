@@ -106,8 +106,13 @@ data class NotebookUiState(
     val archivedNotesCount: Int = 0,
     val activeRemindersCount: Int = 0,
     val allNotesCount: Int = 0,
-    val totalStorageBytes: Long = 0L
-)
+    val totalStorageBytes: Long = 0L,
+    val selectedNoteIds: Set<Long> = emptySet(),
+    val isBatchDeleteDialogVisible: Boolean = false
+) {
+    val isSelectionMode: Boolean
+        get() = selectedNoteIds.isNotEmpty()
+}
 
 private data class DialogsAndMessages(
     val isSaveDialogVisible: Boolean = false,
@@ -132,7 +137,9 @@ private data class DialogsAndMessages(
     val activeFormatDialogNote: VoiceNote? = null,
     val selectedTab: BottomTab = BottomTab.NOTES,
     val isRecordingLocked: Boolean = false,
-    val usageRevision: Long = 0L
+    val usageRevision: Long = 0L,
+    val selectedNoteIds: Set<Long> = emptySet(),
+    val isBatchDeleteDialogVisible: Boolean = false
 )
 
 class VoiceNoteViewModel(
@@ -218,6 +225,8 @@ class VoiceNoteViewModel(
         }
         val allNotesCount = allNotes.size
         val totalStorageBytes = allNotes.sumOf { it.fileSizeBytes.coerceAtLeast(0L) }
+        val visibleIds = tabFilteredNotes.map { it.id }.toSet()
+        val activeSelection = dm.selectedNoteIds.intersect(visibleIds)
 
         NotebookUiState(
             notes = tabFilteredNotes,
@@ -258,7 +267,9 @@ class VoiceNoteViewModel(
             archivedNotesCount = archivedNotesCount,
             activeRemindersCount = activeRemindersCount,
             allNotesCount = allNotesCount,
-            totalStorageBytes = totalStorageBytes
+            totalStorageBytes = totalStorageBytes,
+            selectedNoteIds = activeSelection,
+            isBatchDeleteDialogVisible = dm.isBatchDeleteDialogVisible && activeSelection.isNotEmpty()
         )
     }.stateIn(
         scope = viewModelScope,
@@ -725,7 +736,11 @@ class VoiceNoteViewModel(
     fun selectTab(tab: BottomTab) {
         if (_dialogsAndMessages.value.selectedTab != tab) {
             soundEffectsManager.playTabSelectSound()
-            _dialogsAndMessages.value = _dialogsAndMessages.value.copy(selectedTab = tab)
+            _dialogsAndMessages.value = _dialogsAndMessages.value.copy(
+                selectedTab = tab,
+                selectedNoteIds = emptySet(),
+                isBatchDeleteDialogVisible = false
+            )
         }
     }
 
@@ -813,9 +828,11 @@ class VoiceNoteViewModel(
             stopPlayback()
         }
         viewModelScope.launch {
+            reminderManager.cancelAlarm(note.id)
             repository.deleteNote(note)
             _dialogsAndMessages.value = _dialogsAndMessages.value.copy(
                 noteToDelete = null,
+                selectedNoteIds = _dialogsAndMessages.value.selectedNoteIds - note.id,
                 infoMessage = "Note and audio file deleted"
             )
         }
@@ -823,6 +840,103 @@ class VoiceNoteViewModel(
 
     fun dismissDeleteDialog() {
         _dialogsAndMessages.value = _dialogsAndMessages.value.copy(noteToDelete = null)
+    }
+
+    // --- Batch Multi-Select / Archive / Delete Actions ---
+
+    fun startSelection(note: VoiceNote) {
+        val updated = _dialogsAndMessages.value.selectedNoteIds + note.id
+        _dialogsAndMessages.value = _dialogsAndMessages.value.copy(selectedNoteIds = updated)
+    }
+
+    fun toggleNoteSelection(noteId: Long) {
+        val current = _dialogsAndMessages.value.selectedNoteIds
+        val updated = if (current.contains(noteId)) current - noteId else current + noteId
+        _dialogsAndMessages.value = _dialogsAndMessages.value.copy(
+            selectedNoteIds = updated,
+            isBatchDeleteDialogVisible = if (updated.isEmpty()) false else _dialogsAndMessages.value.isBatchDeleteDialogVisible
+        )
+    }
+
+    fun toggleSelectAll(visibleNotes: List<VoiceNote>) {
+        if (visibleNotes.isEmpty()) return
+        val visibleIds = visibleNotes.map { it.id }.toSet()
+        val current = _dialogsAndMessages.value.selectedNoteIds
+        val allSelected = visibleIds.all { it in current }
+        val updated = if (allSelected) emptySet() else current + visibleIds
+        _dialogsAndMessages.value = _dialogsAndMessages.value.copy(
+            selectedNoteIds = updated,
+            isBatchDeleteDialogVisible = if (updated.isEmpty()) false else _dialogsAndMessages.value.isBatchDeleteDialogVisible
+        )
+    }
+
+    fun clearSelection() {
+        _dialogsAndMessages.value = _dialogsAndMessages.value.copy(
+            selectedNoteIds = emptySet(),
+            isBatchDeleteDialogVisible = false
+        )
+    }
+
+    fun batchSetArchived(archive: Boolean) {
+        val selectedIds = _dialogsAndMessages.value.selectedNoteIds
+        if (selectedIds.isEmpty()) return
+        viewModelScope.launch {
+            val allNotes = repository.getAllNotesSnapshot()
+            val targetIds = allNotes.filter { it.id in selectedIds }.map { it.id }
+            if (targetIds.isEmpty()) {
+                clearSelection()
+                return@launch
+            }
+            repository.setNotesArchived(targetIds, archive)
+            val count = targetIds.size
+            _dialogsAndMessages.value = _dialogsAndMessages.value.copy(
+                selectedNoteIds = emptySet(),
+                isBatchDeleteDialogVisible = false,
+                infoMessage = if (archive) {
+                    "Moved $count ${if (count == 1) "note" else "notes"} to Archives"
+                } else {
+                    "Restored $count ${if (count == 1) "note" else "notes"} to Notes"
+                }
+            )
+        }
+    }
+
+    fun promptBatchDeleteNotes() {
+        if (_dialogsAndMessages.value.selectedNoteIds.isNotEmpty()) {
+            _dialogsAndMessages.value = _dialogsAndMessages.value.copy(isBatchDeleteDialogVisible = true)
+        }
+    }
+
+    fun dismissBatchDeleteDialog() {
+        _dialogsAndMessages.value = _dialogsAndMessages.value.copy(isBatchDeleteDialogVisible = false)
+    }
+
+    fun confirmBatchDeleteNotes() {
+        val selectedIds = _dialogsAndMessages.value.selectedNoteIds
+        if (selectedIds.isEmpty()) {
+            dismissBatchDeleteDialog()
+            return
+        }
+        val currentPlayingId = _playbackState.value.currentNoteId
+        if (currentPlayingId != null && currentPlayingId in selectedIds) {
+            stopPlayback()
+        }
+        viewModelScope.launch {
+            val notesToDelete = repository.getAllNotesSnapshot().filter { it.id in selectedIds }
+            notesToDelete.forEach { note ->
+                reminderManager.cancelAlarm(note.id)
+            }
+            val deletedCount = repository.deleteNotes(notesToDelete)
+            _dialogsAndMessages.value = _dialogsAndMessages.value.copy(
+                selectedNoteIds = emptySet(),
+                isBatchDeleteDialogVisible = false,
+                infoMessage = if (deletedCount == 1) {
+                    "1 note and audio file deleted"
+                } else {
+                    "$deletedCount notes and audio files deleted"
+                }
+            )
+        }
     }
 
     fun deleteAllVoiceNotes() {
@@ -1661,6 +1775,7 @@ class VoiceNoteViewModel(
                             repository.findActiveReminderByQuery(query)
                         } ?: note
                         reminderManager.cancelAlarm(targetNote.id)
+                        soundEffectsManager.playCancelSound()
                         repository.updateReminderDetails(
                             id = targetNote.id,
                             timestamp = targetNote.reminderTimestamp,
@@ -1695,6 +1810,7 @@ class VoiceNoteViewModel(
                             }
                         }
                         if (updateTime != null && updateTime > now) {
+                            soundEffectsManager.playReminderDetectedSound()
                             val scheduled = reminderManager.scheduleAlarm(
                                 noteId = targetNote.id,
                                 title = actionTitle,
@@ -1718,6 +1834,7 @@ class VoiceNoteViewModel(
                         }
                     }
                     ReminderAction.CREATE -> {
+                        soundEffectsManager.playReminderDetectedSound()
                         val now = System.currentTimeMillis()
                         // Prioritize fresh relativeSeconds calculation so AI network latency does NOT swallow tight constraints
                         val relativeSec = reminder.relativeSeconds

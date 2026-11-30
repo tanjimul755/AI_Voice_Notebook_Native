@@ -37,7 +37,9 @@ interface VoiceNoteRepository {
     suspend fun findActiveReminderByQuery(query: String): VoiceNote?
     suspend fun toggleStarred(id: Long)
     suspend fun toggleArchived(id: Long)
+    suspend fun setNotesArchived(ids: List<Long>, archived: Boolean)
     suspend fun deleteNote(note: VoiceNote): Boolean
+    suspend fun deleteNotes(notes: List<VoiceNote>): Int
     suspend fun getAllNotesSnapshot(): List<VoiceNote>
     suspend fun deleteAllNotes(): Int
 }
@@ -146,12 +148,28 @@ class VoiceNoteRepositoryImpl(
         dao.toggleArchived(id)
     }
 
+    override suspend fun setNotesArchived(ids: List<Long>, archived: Boolean) {
+        if (ids.isEmpty()) return
+        ids.chunked(500).forEach { chunk ->
+            dao.setArchivedByIds(chunk, archived)
+        }
+    }
+
     override suspend fun deleteNote(note: VoiceNote): Boolean {
         // 1. Delete the physical audio file from device storage
         audioFileManager.deleteAudioFile(note.filePath)
         // 2. Delete the database record
         dao.deleteVoiceNoteById(note.id)
         return true
+    }
+
+    override suspend fun deleteNotes(notes: List<VoiceNote>): Int {
+        if (notes.isEmpty()) return 0
+        audioFileManager.deleteAllAudioFiles(notes.map { it.filePath })
+        notes.map { it.id }.chunked(500).forEach { chunk ->
+            dao.deleteVoiceNotesByIds(chunk)
+        }
+        return notes.size
     }
 
     override suspend fun getAllNotesSnapshot(): List<VoiceNote> {

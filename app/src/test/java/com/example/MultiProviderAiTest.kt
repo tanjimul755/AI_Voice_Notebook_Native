@@ -288,14 +288,14 @@ class MultiProviderAiTest {
             id = "backup_gemini_2",
             name = "Backup Key 2",
             provider = AiProviderType.GEMINI,
-            model = "gemini-3.8-flash"
+            model = "gemini-3.5-flash-lite"
         )
 
         preferences.saveProfile(backupProfile)
         val fetched = preferences.getProfile("backup_gemini_2")
         assertNotNull(fetched)
         assertEquals("Backup Key 2", fetched?.name)
-        assertEquals("gemini-3.8-flash", fetched?.model)
+        assertEquals("gemini-3.5-flash-lite", fetched?.model)
 
         keyStorage.saveProfileKey("backup_gemini_2", "AIzaSyBackupKey1234567890")
         assertTrue(keyStorage.hasProfileKey("backup_gemini_2"))
@@ -552,7 +552,7 @@ class MultiProviderAiTest {
                 requestBodies.first().replace("\\/", "/").contains("\"mimeType\":\"audio/mp4\"")
             )
             assertTrue("Should have tried requested custom model first", requestedPaths[0].contains("gemini-custom-exp:"))
-            assertTrue("Should have fallen back to default gemini-3.8-flash", requestedPaths[1].contains("gemini-3.8-flash:"))
+            assertTrue("Should have fallen back to default gemini-3.5-flash-lite", requestedPaths[1].contains("gemini-3.5-flash-lite:"))
         } finally {
             server.close()
         }
