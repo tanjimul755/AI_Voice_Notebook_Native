@@ -85,6 +85,25 @@ class AiUsageTracker(context: Context) {
     }
 
     @Synchronized
+    fun recordActiveProfileUsed(profileId: String, task: AiTask) {
+        prefs.edit()
+            .putString(KEY_LAST_USED_PROFILE_ID, profileId)
+            .putString(KEY_LAST_USED_TASK, task.id)
+            .putLong(KEY_LAST_USED_TIMESTAMP_MS, System.currentTimeMillis())
+            .apply()
+        _profileUsageVersion.value = _profileUsageVersion.value + 1
+    }
+
+    fun getLastUsedProfileId(): String? = prefs.getString(KEY_LAST_USED_PROFILE_ID, null)
+
+    fun getLastUsedTask(): AiTask? {
+        val id = prefs.getString(KEY_LAST_USED_TASK, null) ?: return null
+        return AiTask.values().find { it.id == id }
+    }
+
+    fun getLastUsedTimestampMs(): Long = prefs.getLong(KEY_LAST_USED_TIMESTAMP_MS, 0L)
+
+    @Synchronized
     fun recordFailure(
         task: AiTask,
         provider: AiProviderType,
@@ -301,7 +320,7 @@ class AiUsageTracker(context: Context) {
     @Synchronized
     fun resetProfileUsage(profileId: String) {
         val pKey = "profile_$profileId"
-        prefs.edit()
+        val editor = prefs.edit()
             .remove("${pKey}_success")
             .remove("${pKey}_failure")
             .remove("${pKey}_quota")
@@ -314,7 +333,13 @@ class AiUsageTracker(context: Context) {
             .remove("${pKey}_period_failure")
             .remove("${pKey}_last_quota_blocked_at")
             .remove("${pKey}_period_start")
-            .apply()
+        if (prefs.getString(KEY_LAST_USED_PROFILE_ID, null) == profileId) {
+            editor
+                .remove(KEY_LAST_USED_PROFILE_ID)
+                .remove(KEY_LAST_USED_TASK)
+                .remove(KEY_LAST_USED_TIMESTAMP_MS)
+        }
+        editor.apply()
         _profileUsageVersion.value = _profileUsageVersion.value + 1
     }
 
@@ -351,5 +376,8 @@ class AiUsageTracker(context: Context) {
 
     companion object {
         private const val RATE_LIMIT_COOLDOWN_MS = 60_000L
+        private const val KEY_LAST_USED_PROFILE_ID = "last_used_profile_id"
+        private const val KEY_LAST_USED_TASK = "last_used_task"
+        private const val KEY_LAST_USED_TIMESTAMP_MS = "last_used_timestamp_ms"
     }
 }

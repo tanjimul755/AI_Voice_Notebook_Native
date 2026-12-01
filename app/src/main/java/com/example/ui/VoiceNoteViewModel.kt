@@ -108,7 +108,11 @@ data class NotebookUiState(
     val allNotesCount: Int = 0,
     val totalStorageBytes: Long = 0L,
     val selectedNoteIds: Set<Long> = emptySet(),
-    val isBatchDeleteDialogVisible: Boolean = false
+    val isBatchDeleteDialogVisible: Boolean = false,
+    val activeGeminiProfileId: String? = null,
+    val lastUsedGeminiProfileId: String? = null,
+    val lastUsedGeminiTaskLabel: String? = null,
+    val lastUsedGeminiTimestampMs: Long = 0L
 ) {
     val isSelectionMode: Boolean
         get() = selectedNoteIds.isNotEmpty()
@@ -139,7 +143,8 @@ private data class DialogsAndMessages(
     val isRecordingLocked: Boolean = false,
     val usageRevision: Long = 0L,
     val selectedNoteIds: Set<Long> = emptySet(),
-    val isBatchDeleteDialogVisible: Boolean = false
+    val isBatchDeleteDialogVisible: Boolean = false,
+    val inFlightProfileId: String? = null
 )
 
 class VoiceNoteViewModel(
@@ -187,6 +192,11 @@ class VoiceNoteViewModel(
                 _dialogsAndMessages.value = _dialogsAndMessages.value.copy(usageRevision = rev)
             }
         }
+        viewModelScope.launch {
+            aiManager.inFlightProfileId.collect { inFlightId ->
+                _dialogsAndMessages.value = _dialogsAndMessages.value.copy(inFlightProfileId = inFlightId)
+            }
+        }
     }
 
     // Combined reactive UI State flow (exactly 5 flows for standard type-safe combine)
@@ -227,6 +237,17 @@ class VoiceNoteViewModel(
         val totalStorageBytes = allNotes.sumOf { it.fileSizeBytes.coerceAtLeast(0L) }
         val visibleIds = tabFilteredNotes.map { it.id }.toSet()
         val activeSelection = dm.selectedNoteIds.intersect(visibleIds)
+
+        val activeGeminiId = dm.inFlightProfileId ?: aiManager.resolveActiveProfileId(
+            task = AiTask.TRANSCRIPTION,
+            config = dm.settings.transcriptionAiConfig,
+            profiles = dm.settings.apiProfiles
+        )
+        val rawLastUsedId = aiManager.usageTracker.getLastUsedProfileId()
+        val validLastUsedId = rawLastUsedId?.takeIf { id ->
+            dm.settings.apiProfiles.any { it.id == id } &&
+                !aiManager.secureKeyStorage.getProfileKey(id, AiProviderType.GEMINI).isNullOrBlank()
+        }
 
         NotebookUiState(
             notes = tabFilteredNotes,
@@ -269,7 +290,11 @@ class VoiceNoteViewModel(
             allNotesCount = allNotesCount,
             totalStorageBytes = totalStorageBytes,
             selectedNoteIds = activeSelection,
-            isBatchDeleteDialogVisible = dm.isBatchDeleteDialogVisible && activeSelection.isNotEmpty()
+            isBatchDeleteDialogVisible = dm.isBatchDeleteDialogVisible && activeSelection.isNotEmpty(),
+            activeGeminiProfileId = activeGeminiId,
+            lastUsedGeminiProfileId = validLastUsedId,
+            lastUsedGeminiTaskLabel = if (validLastUsedId != null) aiManager.usageTracker.getLastUsedTask()?.displayName else null,
+            lastUsedGeminiTimestampMs = if (validLastUsedId != null) aiManager.usageTracker.getLastUsedTimestampMs() else 0L
         )
     }.stateIn(
         scope = viewModelScope,

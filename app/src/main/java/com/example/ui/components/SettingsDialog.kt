@@ -80,6 +80,10 @@ fun SettingsDialog(
     isWhisperModelAvailable: Boolean,
     usageRecords: List<AiUsageRecord> = emptyList(),
     profileQuotaStatuses: List<ProfileQuotaStatus> = emptyList(),
+    activeProfileId: String? = null,
+    lastUsedProfileId: String? = null,
+    lastUsedTaskLabel: String? = null,
+    lastUsedTimestampMs: Long = 0L,
     totalNotesCount: Int = 0,
     totalStorageBytes: Long = 0L,
     getMaskedKey: (AiProviderType) -> String = { "Configured" },
@@ -656,15 +660,30 @@ fun SettingsDialog(
                             )
                             Spacer(modifier = Modifier.width(12.dp))
                             Column(modifier = Modifier.weight(1f)) {
+                                val activeProfile = activeProfileId?.let { id ->
+                                    settings.apiProfiles.find { it.id == id }
+                                }
+                                val activeKeyPreview = activeProfile?.let {
+                                    extractKeyPreview(getMaskedProfileKey(it))
+                                }?.takeIf { it != "Not Configured" }
                                 Text(
                                     text = "Gemini AI & Backup Keys",
                                     style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
                                     color = MaterialTheme.colorScheme.onSurface
                                 )
                                 Text(
-                                    text = if (isAdvancedExpanded) "Tap to collapse Gemini AI & backup key settings" else "Main Gemini key & verified backup keys",
+                                    text = when {
+                                        isAdvancedExpanded -> "Tap to collapse Gemini AI & backup key settings"
+                                        activeProfile != null && activeKeyPreview != null ->
+                                            "In use: ${activeProfile.name} ($activeKeyPreview)"
+                                        else -> "Main Gemini key & verified backup keys"
+                                    },
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    color = if (!isAdvancedExpanded && activeProfile != null && activeKeyPreview != null) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    }
                                 )
                             }
                             IconButton(
@@ -687,6 +706,10 @@ fun SettingsDialog(
                                 ApiProfilesSection(
                                     profiles = settings.apiProfiles,
                                     profileQuotaStatuses = profileQuotaStatuses,
+                                    activeProfileId = activeProfileId,
+                                    lastUsedProfileId = lastUsedProfileId,
+                                    lastUsedTaskLabel = lastUsedTaskLabel,
+                                    lastUsedTimestampMs = lastUsedTimestampMs,
                                     getMaskedKey = getMaskedProfileKey,
                                     onTestAndSaveMainKey = onTestAndSaveMainKey,
                                     onResetMainKeyToDefault = { onRemoveApiKey(AiProviderType.GEMINI) },

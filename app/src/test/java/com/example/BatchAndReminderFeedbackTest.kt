@@ -2,6 +2,8 @@ package com.example
 
 import android.app.Application
 import android.content.Context
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.click
@@ -9,6 +11,7 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.longClick
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTouchInput
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
@@ -277,5 +280,71 @@ class BatchAndReminderFeedbackTest {
         assertTrue("Remaining note 1 audio should remain intact", f1.exists())
         val remaining = runBlocking { repository.getAllNotesSnapshot() }
         assertEquals(n1.id, remaining.single().id)
+    }
+
+    @Test
+    fun apiProfilesSection_displaysMaskedBackupKeyFirstAndLastChars_andActiveInUseIndicator() {
+        val keyStorage = com.example.ai.security.SecureKeyStorage(context)
+        keyStorage.clearAllKeysForTesting()
+        keyStorage.saveProfileKey(
+            com.example.data.NotebookPreferences.MAIN_GEMINI_PROFILE_ID,
+            "TEST_MAIN_000000000000000000000000"
+        )
+        keyStorage.saveProfileKey(
+            "backup_1",
+            "TEST_KEY_J_0000000000000000000000000000000000_END111"
+        )
+        keyStorage.saveProfileKey(
+            "backup_2",
+            "TEST_KEY_K_0000000000000000000000000000000000_END222"
+        )
+
+        val profiles = listOf(
+            com.example.ai.model.ApiProfile(
+                id = com.example.data.NotebookPreferences.MAIN_GEMINI_PROFILE_ID,
+                name = "Main Gemini API"
+            ),
+            com.example.ai.model.ApiProfile(
+                id = "backup_1",
+                name = "Work Backup"
+            ),
+            com.example.ai.model.ApiProfile(
+                id = "backup_2",
+                name = "Personal Backup"
+            )
+        )
+
+        composeTestRule.setContent {
+            MyApplicationTheme {
+                androidx.compose.foundation.layout.Column(
+                    modifier = androidx.compose.ui.Modifier.verticalScroll(rememberScrollState())
+                ) {
+                    com.example.ui.components.ApiProfilesSection(
+                        profiles = profiles,
+                        activeProfileId = "backup_1",
+                        lastUsedProfileId = "backup_1",
+                        lastUsedTaskLabel = "Audio Transcription",
+                        lastUsedTimestampMs = System.currentTimeMillis(),
+                        getMaskedKey = { p ->
+                            keyStorage.getMaskedProfileKey(p.id, com.example.ai.model.AiProviderType.GEMINI)
+                        },
+                        onTestAndSaveMainKey = { _, _, _ -> },
+                        onResetMainKeyToDefault = {},
+                        onTestAndAddGeminiProfile = { _, _, _, _ -> },
+                        onTestAndUpdateBackupProfile = { _, _, _, _ -> },
+                        onSaveProfile = { _, _ -> },
+                        onDeleteProfile = {},
+                        onTestProfile = { _, _ -> }
+                    )
+                }
+            }
+        }
+
+        composeTestRule.onNodeWithTag("active_gemini_key_banner").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("active_key_badge_backup_1").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithTag("profile_key_preview_backup_1").performScrollTo().assertTextEquals("TEST_KEY_J••••END111")
+        composeTestRule.onNodeWithTag("profile_key_preview_backup_2").performScrollTo().assertTextEquals("TEST_KEY_K••••END222")
+        composeTestRule.onAllNodes(androidx.compose.ui.test.hasTestTag("active_key_badge_default_gemini"))
+            .fetchSemanticsNodes().let { assertTrue("Main key should not show In Use while backup_1 is active", it.isEmpty()) }
     }
 }

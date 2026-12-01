@@ -1154,4 +1154,62 @@ class MultiProviderAiTest {
             server.close()
         }
     }
+
+    @Test
+    fun secureKeyStorage_maskedPreviewShowsFirstAndLastCharactersDistinctly() {
+        val keyA = "TEST_KEY_J_0000000000000000000000000000000000_END111"
+        val keyB = "TEST_KEY_K_0000000000000000000000000000000000_END222"
+
+        keyStorage.saveProfileKey("backup_a", keyA)
+        keyStorage.saveProfileKey("backup_b", keyB)
+
+        val maskedA = keyStorage.getMaskedProfileKey("backup_a", AiProviderType.GEMINI)
+        val maskedB = keyStorage.getMaskedProfileKey("backup_b", AiProviderType.GEMINI)
+
+        assertTrue("Masked key A should show first chars: $maskedA", maskedA.contains("TEST_KEY_J"))
+        assertTrue("Masked key A should show last chars: $maskedA", maskedA.endsWith("END111"))
+        assertTrue("Masked key B should show first chars: $maskedB", maskedB.contains("TEST_KEY_K"))
+        assertTrue("Masked key B should show last chars: $maskedB", maskedB.endsWith("END222"))
+        assertFalse("Middle characters should remain hidden", maskedA.contains("0000000"))
+        assertTrue("Short key should still mask safely", SecureKeyStorage.formatMaskedKeyPreview("short").contains("••••"))
+    }
+
+    @Test
+    fun aiManager_resolveActiveProfileId_tracksPrimaryAndFailoverActiveKey() = runBlocking {
+        val mainKey = "AQ.Ab8RN6MainKey1111111111111111111"
+        val backupKey = "AQ.Ab8RN6BackupKey2222222222222222"
+
+        val mainProfile = ApiProfile(
+            id = NotebookPreferences.MAIN_GEMINI_PROFILE_ID,
+            name = "Main Gemini API",
+            provider = AiProviderType.GEMINI,
+            model = DEFAULT_GEMINI_MODEL
+        )
+        val backupProfile = ApiProfile(
+            id = "backup_1",
+            name = "Backup 1",
+            provider = AiProviderType.GEMINI,
+            model = DEFAULT_GEMINI_MODEL
+        )
+        keyStorage.saveProfileKey(mainProfile.id, mainKey)
+        keyStorage.saveProfileKey(backupProfile.id, backupKey)
+
+        val profiles = listOf(mainProfile, backupProfile)
+        assertEquals(
+            mainProfile.id,
+            aiManager.resolveActiveProfileId(profiles = profiles)
+        )
+
+        // When main hits 429 cooldown, resolveActiveProfileId must indicate Backup 1 is now in use
+        usageTracker.recordProfileFailure(mainProfile.id, AiTask.TRANSCRIPTION, AiProviderType.GEMINI, isQuotaBlocked = true)
+        assertEquals(
+            backupProfile.id,
+            aiManager.resolveActiveProfileId(profiles = profiles)
+        )
+
+        // Recording active usage records last-used profile & task and respects reset
+        usageTracker.recordActiveProfileUsed(backupProfile.id, AiTask.TRANSCRIPTION)
+        assertEquals(backupProfile.id, usageTracker.getLastUsedProfileId())
+        assertEquals(AiTask.TRANSCRIPTION, usageTracker.getLastUsedTask())
+    }
 }

@@ -122,13 +122,7 @@ class SecureKeyStorage(private val context: Context) {
         }
         val isProfileDirect = hasProfileKey(profileId)
         val prefix = if (isProfileDirect) "Profile Key: " else "Provider Key: "
-        return if (key.length <= 8) {
-            prefix + "••••••••"
-        } else {
-            val visibleEnding = key.takeLast(4)
-            val dots = "•".repeat(8)
-            "$prefix$dots$visibleEnding"
-        }
+        return prefix + formatMaskedKeyPreview(key)
     }
 
     @Synchronized
@@ -152,13 +146,7 @@ class SecureKeyStorage(private val context: Context) {
         }
         val isUserSet = hasUserConfiguredKey(provider)
         val prefix = if (isUserSet) "Custom: " else "Secrets: "
-        return if (key.length <= 8) {
-            prefix + "••••••••"
-        } else {
-            val visibleEnding = key.takeLast(4)
-            val dots = "•".repeat(8)
-            "$prefix$dots$visibleEnding"
-        }
+        return prefix + formatMaskedKeyPreview(key)
     }
 
     private fun getPrefKey(provider: AiProviderType): String {
@@ -260,5 +248,18 @@ class SecureKeyStorage(private val context: Context) {
             result[i] = (bytes[i].toInt() xor mask[i % mask.size].toInt()).toByte()
         }
         return result
+    }
+
+    companion object {
+        fun formatMaskedKeyPreview(rawKey: String): String {
+            val key = rawKey.trim()
+            if (key.isEmpty()) return "Not Configured"
+            return when {
+                key.length <= 6 -> "••••"
+                key.length <= 11 -> "${key.take(2)}••••${key.takeLast(2)}"
+                key.length <= 19 -> "${key.take(4)}••••${key.takeLast(4)}"
+                else -> "${key.take(10)}••••${key.takeLast(6)}"
+            }
+        }
     }
 }

@@ -1,7 +1,10 @@
 package com.example.ui.components
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -10,6 +13,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
@@ -39,8 +43,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -62,6 +68,10 @@ import com.example.data.NotebookPreferences
 fun ApiProfilesSection(
     profiles: List<ApiProfile>,
     profileQuotaStatuses: List<ProfileQuotaStatus> = emptyList(),
+    activeProfileId: String? = null,
+    lastUsedProfileId: String? = null,
+    lastUsedTaskLabel: String? = null,
+    lastUsedTimestampMs: Long = 0L,
     getMaskedKey: (ApiProfile) -> String,
     onTestAndSaveMainKey: (String, String, (Result<String>) -> Unit) -> Unit,
     onResetMainKeyToDefault: () -> Unit,
@@ -84,12 +94,35 @@ fun ApiProfilesSection(
     var isAddingBackup by remember { mutableStateOf(false) }
     var backupListNotice by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
 
+    val resolvedActiveProfile = activeProfileId?.let { id ->
+        if (id == mainProfile.id) mainProfile else backupProfiles.find { it.id == id }
+    }
+    val resolvedActiveMasked = resolvedActiveProfile?.let { extractKeyPreview(getMaskedKey(it)) }
+        ?.takeIf { it != "Not Configured" }
+
     Column(modifier = Modifier.fillMaxWidth()) {
+        // 0. CURRENTLY ACTIVE KEY BANNER
+        ActiveKeyBanner(
+            activeProfile = resolvedActiveProfile,
+            activeKeyPreview = resolvedActiveMasked,
+            isFailoverBackup = resolvedActiveProfile != null && resolvedActiveProfile.id != mainProfile.id,
+            lastUsedProfileName = lastUsedProfileId?.let { id ->
+                profiles.find { it.id == id }?.name
+            },
+            lastUsedTaskLabel = lastUsedTaskLabel
+        )
+
+        Spacer(modifier = Modifier.height(10.dp))
+
         // 1. MAIN GEMINI API CARD
         MainGeminiApiCard(
             profile = mainProfile,
             quotaStatus = statusById[mainProfile.id],
             maskedKey = getMaskedKey(mainProfile),
+            isInUse = activeProfileId == mainProfile.id,
+            isLastUsed = lastUsedProfileId == mainProfile.id,
+            lastUsedTaskLabel = lastUsedTaskLabel,
+            lastUsedTimestampMs = lastUsedTimestampMs,
             onTest = { onResult -> onTestProfile(mainProfile, onResult) },
             onTestAndSaveKey = { key, onResult ->
                 onTestAndSaveMainKey(key, DEFAULT_GEMINI_MODEL, onResult)
@@ -178,6 +211,10 @@ fun ApiProfilesSection(
                     profile = profile,
                     quotaStatus = statusById[profile.id],
                     maskedKey = getMaskedKey(profile),
+                    isInUse = profile.isEnabled && activeProfileId == profile.id,
+                    isLastUsed = lastUsedProfileId == profile.id,
+                    lastUsedTaskLabel = lastUsedTaskLabel,
+                    lastUsedTimestampMs = lastUsedTimestampMs,
                     onToggleEnabled = { enabled ->
                         onSaveProfile(profile.copy(isEnabled = enabled), null)
                     },
@@ -192,15 +229,85 @@ fun ApiProfilesSection(
 }
 
 @Composable
+private fun ActiveKeyBanner(
+    activeProfile: ApiProfile?,
+    activeKeyPreview: String?,
+    isFailoverBackup: Boolean,
+    lastUsedProfileName: String?,
+    lastUsedTaskLabel: String?
+) {
+    val hasActive = activeProfile != null && activeKeyPreview != null
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = if (hasActive) {
+            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+        } else {
+            MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.45f)
+        },
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("active_gemini_key_banner")
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(9.dp)
+                    .clip(CircleShape)
+                    .background(if (hasActive) Color(0xFF2E7D32) else Color(0xFFC62828))
+            )
+            Spacer(modifier = Modifier.width(10.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = if (hasActive) {
+                        if (isFailoverBackup) {
+                            "In Use (Failover): ${activeProfile!!.name}"
+                        } else {
+                            "In Use: ${activeProfile!!.name}"
+                        }
+                    } else {
+                        "No Active Gemini API Key"
+                    },
+                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                if (hasActive && activeKeyPreview != null) {
+                    Text(
+                        text = activeKeyPreview,
+                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+                if (lastUsedProfileName != null && lastUsedTaskLabel != null) {
+                    Text(
+                        text = "Last request served by $lastUsedProfileName ($lastUsedTaskLabel)",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun MainGeminiApiCard(
     profile: ApiProfile,
     quotaStatus: ProfileQuotaStatus?,
     maskedKey: String,
+    isInUse: Boolean,
+    isLastUsed: Boolean,
+    lastUsedTaskLabel: String?,
+    lastUsedTimestampMs: Long,
     onTest: ((Result<String>) -> Unit) -> Unit,
     onTestAndSaveKey: (String, (Result<String>) -> Unit) -> Unit,
     onResetToDefault: () -> Unit
 ) {
     val isReady = maskedKey != "Not Configured"
+    val keyPreview = extractKeyPreview(maskedKey)
+    val isCustomKey = maskedKey.startsWith("Profile Key:") || maskedKey.startsWith("Custom:")
     val isQuotaRenewing = isReady && quotaStatus?.isQuotaExhausted == true
     var isTesting by remember { mutableStateOf(false) }
     var testResultText by remember { mutableStateOf<String?>(null) }
@@ -214,7 +321,19 @@ private fun MainGeminiApiCard(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("main_gemini_api_card"),
-        shape = RoundedCornerShape(14.dp)
+        shape = RoundedCornerShape(14.dp),
+        border = if (isInUse && isReady) {
+            BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary)
+        } else {
+            CardDefaults.outlinedCardBorder()
+        },
+        colors = CardDefaults.outlinedCardColors(
+            containerColor = if (isInUse && isReady) {
+                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.18f)
+            } else {
+                MaterialTheme.colorScheme.surface
+            }
+        )
     ) {
         Column(modifier = Modifier.padding(14.dp)) {
             Row(
@@ -240,7 +359,11 @@ private fun MainGeminiApiCard(
                             color = MaterialTheme.colorScheme.onSurface
                         )
                         Text(
-                            text = if (isReady) "$DEFAULT_GEMINI_MODEL • $maskedKey" else "$DEFAULT_GEMINI_MODEL • No key set yet",
+                            text = if (isReady) {
+                                "$DEFAULT_GEMINI_MODEL • ${if (isCustomKey) "Custom Key" else "Built-in Key"}"
+                            } else {
+                                "$DEFAULT_GEMINI_MODEL • No key set yet"
+                            },
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
@@ -249,29 +372,47 @@ private fun MainGeminiApiCard(
                     }
                 }
 
-                Surface(
-                    shape = RoundedCornerShape(8.dp),
-                    color = when {
+                Spacer(modifier = Modifier.width(6.dp))
+
+                StatusBadgePill(
+                    text = when {
+                        !isReady -> "Key Needed"
+                        isInUse && isReady -> "In Use"
+                        isQuotaRenewing -> "Quota 429 • Renewing"
+                        else -> "Standby"
+                    },
+                    isActiveDot = isInUse && isReady,
+                    containerColor = when {
                         !isReady -> Color(0xFFFFEBEE)
+                        isInUse && isReady -> MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
                         isQuotaRenewing -> Color(0xFFFFF8E1)
                         else -> Color(0xFFE8F5E9)
-                    }
-                ) {
-                    Text(
-                        text = when {
-                            !isReady -> "Key Needed"
-                            isQuotaRenewing -> "Quota 429 • Renewing"
-                            else -> "Default • Ready"
-                        },
-                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                        color = when {
-                            !isReady -> Color(0xFFC62828)
-                            isQuotaRenewing -> Color(0xFFE65100)
-                            else -> Color(0xFF2E7D32)
-                        },
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                    )
-                }
+                    },
+                    contentColor = when {
+                        !isReady -> Color(0xFFC62828)
+                        isInUse && isReady -> MaterialTheme.colorScheme.primary
+                        isQuotaRenewing -> Color(0xFFE65100)
+                        else -> Color(0xFF2E7D32)
+                    },
+                    tag = if (isInUse && isReady) "active_key_badge_${profile.id}" else null
+                )
+            }
+
+            if (isReady) {
+                Spacer(modifier = Modifier.height(8.dp))
+                MaskedKeyPreviewPill(
+                    keyPreview = keyPreview,
+                    tag = "main_gemini_key_preview"
+                )
+            }
+
+            if (isLastUsed && lastUsedTaskLabel != null) {
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = formatLastUsedLabel(lastUsedTaskLabel, lastUsedTimestampMs),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary
+                )
             }
 
             Spacer(modifier = Modifier.height(10.dp))
@@ -529,12 +670,17 @@ private fun BackupGeminiApiCard(
     profile: ApiProfile,
     quotaStatus: ProfileQuotaStatus?,
     maskedKey: String,
+    isInUse: Boolean,
+    isLastUsed: Boolean,
+    lastUsedTaskLabel: String?,
+    lastUsedTimestampMs: Long,
     onToggleEnabled: (Boolean) -> Unit,
     onUpdateBackup: (ApiProfile, String, String?, (Result<ApiProfile>) -> Unit) -> Unit,
     onDelete: () -> Unit,
     onTest: (ApiProfile, (Result<String>) -> Unit) -> Unit
 ) {
     val isQuotaRenewing = profile.isEnabled && quotaStatus?.isQuotaExhausted == true
+    val keyPreview = extractKeyPreview(maskedKey)
     var isTesting by remember { mutableStateOf(false) }
     var testResultText by remember { mutableStateOf<String?>(null) }
     var testIsSuccess by remember { mutableStateOf(false) }
@@ -550,7 +696,19 @@ private fun BackupGeminiApiCard(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("profile_card_${profile.id}"),
-        shape = RoundedCornerShape(12.dp)
+        shape = RoundedCornerShape(12.dp),
+        border = if (isInUse) {
+            BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary)
+        } else {
+            CardDefaults.outlinedCardBorder()
+        },
+        colors = CardDefaults.outlinedCardColors(
+            containerColor = if (isInUse) {
+                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.18f)
+            } else {
+                MaterialTheme.colorScheme.surface
+            }
+        )
     ) {
         Column(modifier = Modifier.padding(12.dp)) {
             Row(
@@ -569,32 +727,31 @@ private fun BackupGeminiApiCard(
                             modifier = Modifier.weight(1f, fill = false)
                         )
                         Spacer(modifier = Modifier.width(6.dp))
-                        Surface(
-                            shape = RoundedCornerShape(4.dp),
-                            color = when {
+                        StatusBadgePill(
+                            text = when {
+                                !profile.isEnabled -> "Paused"
+                                isInUse -> "In Use"
+                                isQuotaRenewing -> "Quota 429 • Renewing"
+                                else -> "Standby"
+                            },
+                            isActiveDot = isInUse,
+                            containerColor = when {
                                 !profile.isEnabled -> MaterialTheme.colorScheme.surfaceVariant
+                                isInUse -> MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
                                 isQuotaRenewing -> Color(0xFFFFF8E1)
                                 else -> Color(0xFFE8F5E9)
-                            }
-                        ) {
-                            Text(
-                                text = when {
-                                    !profile.isEnabled -> "Paused"
-                                    isQuotaRenewing -> "Quota 429 • Renewing"
-                                    else -> "Backup • Ready"
-                                },
-                                style = MaterialTheme.typography.labelSmall,
-                                color = when {
-                                    !profile.isEnabled -> MaterialTheme.colorScheme.onSurfaceVariant
-                                    isQuotaRenewing -> Color(0xFFE65100)
-                                    else -> Color(0xFF2E7D32)
-                                },
-                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                            )
-                        }
+                            },
+                            contentColor = when {
+                                !profile.isEnabled -> MaterialTheme.colorScheme.onSurfaceVariant
+                                isInUse -> MaterialTheme.colorScheme.primary
+                                isQuotaRenewing -> Color(0xFFE65100)
+                                else -> Color(0xFF2E7D32)
+                            },
+                            tag = if (isInUse) "active_key_badge_${profile.id}" else null
+                        )
                     }
                     Text(
-                        text = "$DEFAULT_GEMINI_MODEL • $maskedKey",
+                        text = DEFAULT_GEMINI_MODEL,
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
@@ -606,6 +763,21 @@ private fun BackupGeminiApiCard(
                     checked = profile.isEnabled,
                     onCheckedChange = onToggleEnabled,
                     modifier = Modifier.testTag("toggle_profile_${profile.id}")
+                )
+            }
+
+            Spacer(modifier = Modifier.height(6.dp))
+            MaskedKeyPreviewPill(
+                keyPreview = keyPreview,
+                tag = "profile_key_preview_${profile.id}"
+            )
+
+            if (isLastUsed && lastUsedTaskLabel != null) {
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = formatLastUsedLabel(lastUsedTaskLabel, lastUsedTimestampMs),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary
                 )
             }
 
@@ -813,4 +985,95 @@ internal fun ConnectionStatusBanner(
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
         )
     }
+}
+
+@Composable
+private fun MaskedKeyPreviewPill(
+    keyPreview: String,
+    tag: String
+) {
+    Surface(
+        shape = RoundedCornerShape(8.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(
+                imageVector = Icons.Default.Key,
+                contentDescription = "API key preview",
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(14.dp)
+            )
+            Spacer(modifier = Modifier.width(6.dp))
+            Text(
+                text = keyPreview,
+                style = MaterialTheme.typography.labelMedium.copy(
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Medium
+                ),
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.testTag(tag)
+            )
+        }
+    }
+}
+
+@Composable
+private fun StatusBadgePill(
+    text: String,
+    isActiveDot: Boolean,
+    containerColor: Color,
+    contentColor: Color,
+    tag: String? = null
+) {
+    Surface(
+        shape = RoundedCornerShape(6.dp),
+        color = containerColor,
+        modifier = if (tag != null) Modifier.testTag(tag) else Modifier
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            if (isActiveDot) {
+                Box(
+                    modifier = Modifier
+                        .size(6.dp)
+                        .clip(CircleShape)
+                        .background(contentColor)
+                )
+                Spacer(modifier = Modifier.width(4.dp))
+            }
+            Text(
+                text = text,
+                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                color = contentColor
+            )
+        }
+    }
+}
+
+internal fun extractKeyPreview(maskedKey: String): String {
+    return maskedKey
+        .removePrefix("Profile Key: ")
+        .removePrefix("Provider Key: ")
+        .removePrefix("Custom: ")
+        .removePrefix("Secrets: ")
+}
+
+private fun formatLastUsedLabel(taskLabel: String, timestampMs: Long): String {
+    if (timestampMs <= 0L) return "Last used for $taskLabel"
+    val diffSec = ((System.currentTimeMillis() - timestampMs) / 1000L).coerceAtLeast(0L)
+    val rel = when {
+        diffSec < 60L -> "just now"
+        diffSec < 3600L -> "${diffSec / 60L}m ago"
+        diffSec < 86400L -> "${diffSec / 3600L}h ago"
+        else -> "${diffSec / 86400L}d ago"
+    }
+    return "Last used for $taskLabel • $rel"
 }

@@ -15,6 +15,9 @@ import com.example.ai.usage.AiUsageTracker
 import com.example.reminder.DetectedReminder
 import com.example.transcription.GeminiTranscriptionFormat
 import java.io.File
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
 private const val TAG = "AiManager"
 
@@ -35,6 +38,9 @@ class AiManager(
     val usageTracker: AiUsageTracker = AiUsageTracker(context),
     private val geminiClient: GeminiAiClient = GeminiAiClient(usageTracker = usageTracker)
 ) {
+
+    private val _inFlightProfileId = MutableStateFlow<String?>(null)
+    val inFlightProfileId: StateFlow<String?> = _inFlightProfileId.asStateFlow()
 
     /**
      * Resolves the ordered candidate Gemini profiles for a given task:
@@ -102,6 +108,37 @@ class AiManager(
         }
     }
 
+    /**
+     * Returns the ID of the Gemini profile currently in use for AI requests:
+     * - If a request is actively in flight, returns that profile ID.
+     * - Otherwise selects the first enabled candidate with a configured key and no active cooldown.
+     * - If all configured keys are in rate-limit cooldown, returns the oldest-blocked candidate.
+     */
+    fun resolveActiveProfileId(
+        task: AiTask = AiTask.TRANSCRIPTION,
+        config: TaskAiConfig = TaskAiConfig(task = task),
+        profiles: List<ApiProfile> = emptyList()
+    ): String? {
+        val candidates = resolveCandidateProfiles(task, config, profiles)
+        val inFlight = _inFlightProfileId.value
+        if (inFlight != null && candidates.any { it.id == inFlight && !secureKeyStorage.getProfileKey(it.id, AiProviderType.GEMINI).isNullOrBlank() }) {
+            return inFlight
+        }
+        val configured = candidates.filter {
+            !secureKeyStorage.getProfileKey(it.id, AiProviderType.GEMINI).isNullOrBlank()
+        }
+        if (configured.isEmpty()) return null
+
+        val ready = configured.firstOrNull { !usageTracker.getProfileQuotaStatus(it).isQuotaExhausted }
+        if (ready != null) return ready.id
+
+        return configured
+            .filter { usageTracker.isRateLimitCooldownOnly(it) }
+            .minByOrNull { usageTracker.getLastQuotaBlockedAt(it.id) }
+            ?.id
+            ?: configured.first().id
+    }
+
     private suspend fun <T> executeWithFailover(
         task: AiTask,
         config: TaskAiConfig,
@@ -132,6 +169,7 @@ class AiManager(
             }
 
             Log.d(TAG, "Executing ${task.id} with '${profile.name}' (${profile.model})...")
+            _inFlightProfileId.value = profile.id
             val callResult = invokeCall(profile, apiKey)
             if (callResult.isSuccess) {
                 return callResult
@@ -160,51 +198,55 @@ class AiManager(
             return null
         }
 
-        // Pass 1: Try all non-exhausted candidates first
-        for (profile in candidates) {
-            val apiKey = secureKeyStorage.getProfileKey(profile.id, AiProviderType.GEMINI)
-            if (apiKey.isNullOrBlank()) {
-                if (firstMissingKeyError == null) {
-                    firstMissingKeyError = IllegalStateException("Missing API key for ${profile.name}.")
+        try {
+            // Pass 1: Try all non-exhausted candidates first
+            for (profile in candidates) {
+                val apiKey = secureKeyStorage.getProfileKey(profile.id, AiProviderType.GEMINI)
+                if (apiKey.isNullOrBlank()) {
+                    if (firstMissingKeyError == null) {
+                        firstMissingKeyError = IllegalStateException("Missing API key for ${profile.name}.")
+                    }
+                    continue
                 }
-                continue
-            }
 
-            val quotaStatus = usageTracker.getProfileQuotaStatus(profile)
-            if (quotaStatus.isQuotaExhausted) {
-                Log.w(TAG, "Gemini profile '${profile.name}' quota is in cooldown. Deferring...")
-                lastQuotaError = IllegalStateException("Profile '${profile.name}' quota exhausted.")
-                if (usageTracker.isRateLimitCooldownOnly(profile)) {
-                    cooldownCandidates.add(profile)
+                val quotaStatus = usageTracker.getProfileQuotaStatus(profile)
+                if (quotaStatus.isQuotaExhausted) {
+                    Log.w(TAG, "Gemini profile '${profile.name}' quota is in cooldown. Deferring...")
+                    lastQuotaError = IllegalStateException("Profile '${profile.name}' quota exhausted.")
+                    if (usageTracker.isRateLimitCooldownOnly(profile)) {
+                        cooldownCandidates.add(profile)
+                    }
+                    continue
                 }
-                continue
-            }
 
-            val success = attemptProfile(profile)
-            if (success != null) {
-                return success
-            }
-            if (haltedByNetworkTimeout) break
-        }
-
-        // Pass 2: If all fresh keys failed/skipped (and not halted by network timeout),
-        // retry cooldown keys oldest-blocked first in case quota already renewed.
-        if (!haltedByNetworkTimeout && cooldownCandidates.isNotEmpty()) {
-            val sortedCooldown = cooldownCandidates.sortedBy { usageTracker.getLastQuotaBlockedAt(it.id) }
-            for (profile in sortedCooldown) {
                 val success = attemptProfile(profile)
                 if (success != null) {
                     return success
                 }
                 if (haltedByNetworkTimeout) break
             }
-        }
 
-        val finalError = lastApiError
-            ?: lastQuotaError
-            ?: firstMissingKeyError
-            ?: IllegalStateException(allFailedFallbackMessage)
-        return Result.failure(finalError)
+            // Pass 2: If all fresh keys failed/skipped (and not halted by network timeout),
+            // retry cooldown keys oldest-blocked first in case quota already renewed.
+            if (!haltedByNetworkTimeout && cooldownCandidates.isNotEmpty()) {
+                val sortedCooldown = cooldownCandidates.sortedBy { usageTracker.getLastQuotaBlockedAt(it.id) }
+                for (profile in sortedCooldown) {
+                    val success = attemptProfile(profile)
+                    if (success != null) {
+                        return success
+                    }
+                    if (haltedByNetworkTimeout) break
+                }
+            }
+
+            val finalError = lastApiError
+                ?: lastQuotaError
+                ?: firstMissingKeyError
+                ?: IllegalStateException(allFailedFallbackMessage)
+            return Result.failure(finalError)
+        } finally {
+            _inFlightProfileId.value = null
+        }
     }
 
     /**
@@ -251,6 +293,7 @@ class AiManager(
                     provider = AiProviderType.GEMINI,
                     audioDurationMs = audioFile.length()
                 )
+                usageTracker.recordActiveProfileUsed(profile.id, AiTask.TRANSCRIPTION)
             }
             res
         }
@@ -296,6 +339,7 @@ class AiManager(
                     task = AiTask.REMINDER_INTERPRETATION,
                     provider = AiProviderType.GEMINI
                 )
+                usageTracker.recordActiveProfileUsed(profile.id, AiTask.REMINDER_INTERPRETATION)
             }
             res
         }
@@ -343,6 +387,7 @@ class AiManager(
                     task = AiTask.TRANSCRIPT_FORMATTING,
                     provider = AiProviderType.GEMINI
                 )
+                usageTracker.recordActiveProfileUsed(profile.id, AiTask.TRANSCRIPT_FORMATTING)
             }
             res
         }
