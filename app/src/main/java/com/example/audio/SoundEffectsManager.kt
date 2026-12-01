@@ -40,18 +40,28 @@ open class SoundEffectsManager(private val context: Context) {
     @Volatile
     private var startSoundLoaded: Boolean = false
 
+    @Volatile
+    private var reminderSoundId: Int = 0
+
+    @Volatile
+    private var reminderSoundLoaded: Boolean = false
+
     private val soundPool: SoundPool? = try {
         SoundPool.Builder()
-            .setMaxStreams(2)
+            .setMaxStreams(4)
             .setAudioAttributes(sonificationAttributes)
             .build()
             .apply {
                 setOnLoadCompleteListener { _, sampleId, status ->
-                    if (status == 0 && sampleId == startSoundId) {
-                        startSoundLoaded = true
+                    if (status == 0) {
+                        when (sampleId) {
+                            startSoundId -> startSoundLoaded = true
+                            reminderSoundId -> reminderSoundLoaded = true
+                        }
                     }
                 }
                 startSoundId = load(context, R.raw.whatsapp_voice_note_start, 1)
+                reminderSoundId = load(context, R.raw.reminder_detected, 1)
             }
     } catch (e: Exception) {
         Log.d("SoundEffectsManager", "SoundPool unavailable: ${e.message}")
@@ -129,7 +139,7 @@ open class SoundEffectsManager(private val context: Context) {
         }
         try {
             executor.execute {
-                if (!playRawStartSoundWithMediaPlayer()) {
+                if (!playRawSoundWithMediaPlayer(R.raw.whatsapp_voice_note_start)) {
                     playPcmBuffer(startPcmData)
                 }
             }
@@ -138,9 +148,9 @@ open class SoundEffectsManager(private val context: Context) {
         }
     }
 
-    private fun playRawStartSoundWithMediaPlayer(): Boolean {
+    private fun playRawSoundWithMediaPlayer(@androidx.annotation.RawRes resId: Int): Boolean {
         return try {
-            val afd = context.resources.openRawResourceFd(R.raw.whatsapp_voice_note_start) ?: return false
+            val afd = context.resources.openRawResourceFd(resId) ?: return false
             val mp = MediaPlayer()
             mp.setAudioAttributes(sonificationAttributes)
             afd.use { descriptor ->
@@ -162,7 +172,7 @@ open class SoundEffectsManager(private val context: Context) {
             mp.start()
             true
         } catch (e: Exception) {
-            Log.d("SoundEffectsManager", "Raw MP3 start sound fallback triggered: ${e.message}")
+            Log.d("SoundEffectsManager", "Raw sound MediaPlayer fallback triggered: ${e.message}")
             false
         }
     }
@@ -239,7 +249,7 @@ open class SoundEffectsManager(private val context: Context) {
     }
 
     /**
-     * Plays a bright ascending chime paired with a distinct double-pulse haptic vibration
+     * Plays a crystal-clear ascending chime paired with a distinct double-pulse haptic vibration
      * when a reminder intent is detected in a transcribed voice note.
      */
     open fun playReminderDetectedSound() {
@@ -247,7 +257,24 @@ open class SoundEffectsManager(private val context: Context) {
             timings = longArrayOf(0, 45, 55, 75),
             amplitudes = intArrayOf(0, 185, 0, 255)
         )
-        enqueueSound(reminderDetectedPcmData)
+        try {
+            val pool = soundPool
+            if (pool != null && reminderSoundLoaded && reminderSoundId != 0) {
+                val streamId = pool.play(reminderSoundId, 1.0f, 1.0f, 1, 0, 1.0f)
+                if (streamId != 0) return
+            }
+        } catch (_: Exception) {
+            // Fall through to MediaPlayer / synthesized fallback
+        }
+        try {
+            executor.execute {
+                if (!playRawSoundWithMediaPlayer(R.raw.reminder_detected)) {
+                    playPcmBuffer(reminderDetectedPcmData)
+                }
+            }
+        } catch (_: Exception) {
+            // Ignore executor errors during teardown
+        }
     }
 
     private fun enqueueSound(pcmData: ShortArray) {
@@ -298,12 +325,14 @@ open class SoundEffectsManager(private val context: Context) {
     private fun playPcmBuffer(pcmData: ShortArray) {
         var track: AudioTrack? = null
         try {
-            val bufferSize = pcmData.size * 2
-
-            val attributes = AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
-                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                .build()
+            val bufferSize = maxOf(
+                pcmData.size * 2,
+                AudioTrack.getMinBufferSize(
+                    SAMPLE_RATE,
+                    AudioFormat.CHANNEL_OUT_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT
+                ).coerceAtLeast(4096)
+            )
 
             val format = AudioFormat.Builder()
                 .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
@@ -312,16 +341,16 @@ open class SoundEffectsManager(private val context: Context) {
                 .build()
 
             track = AudioTrack.Builder()
-                .setAudioAttributes(attributes)
+                .setAudioAttributes(sonificationAttributes)
                 .setAudioFormat(format)
                 .setBufferSizeInBytes(bufferSize)
-                .setTransferMode(AudioTrack.MODE_STATIC)
+                .setTransferMode(AudioTrack.MODE_STREAM)
                 .build()
 
-            track.write(pcmData, 0, pcmData.size)
             track.play()
+            track.write(pcmData, 0, pcmData.size)
 
-            val playTimeMs = (pcmData.size.toDouble() / SAMPLE_RATE * 1000).toLong() + 25
+            val playTimeMs = (pcmData.size.toDouble() / SAMPLE_RATE * 1000).toLong() + 140
             Thread.sleep(playTimeMs)
         } catch (e: Exception) {
             Log.d("SoundEffectsManager", "Sonification playback skipped: ${e.message}")
@@ -443,30 +472,38 @@ open class SoundEffectsManager(private val context: Context) {
         }
 
         private fun synthesizeReminderChime(): ShortArray {
+            val totalSamples = (SAMPLE_RATE * 0.68).toInt()
+            val mix = DoubleArray(totalSamples)
             val notes = listOf(
-                783.99 to 65,   // G5
-                987.77 to 65,   // B5
-                1174.66 to 135  // D6
+                Triple(0.000, 880.00, 0.36 to 5.8),   // A5
+                Triple(0.095, 1108.73, 0.40 to 5.2),  // C#6
+                Triple(0.190, 1318.51, 0.56 to 4.2)   // E6
             )
-            val sampleCounts = notes.map { (SAMPLE_RATE * it.second / 1000.0).toInt().coerceAtLeast(1) }
-            val totalSamples = sampleCounts.sum()
-            val result = ShortArray(totalSamples)
-            var offset = 0
-            notes.forEachIndexed { noteIdx, (freq, _) ->
-                val count = sampleCounts[noteIdx]
-                val isLast = noteIdx == notes.lastIndex
-                for (i in 0 until count) {
-                    val t = i.toDouble() / SAMPLE_RATE
-                    val progress = i.toDouble() / count
-                    val attack = if (i < count * 0.08) i / (count * 0.08) else 1.0
-                    val decay = if (isLast) (1.0 - progress) * (1.0 - progress * 0.5) else envelope(i, count)
-                    val wave = 0.78 * sin(2.0 * PI * freq * t) + 0.22 * sin(2.0 * PI * freq * 2.0 * t)
-                    val sampleVal = (wave * MAX_AMPLITUDE * attack * decay).toInt()
-                    result[offset + i] = sampleVal.coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+            for ((startSec, freq, gainAndDecay) in notes) {
+                val (gain, decayRate) = gainAndDecay
+                val startIdx = (startSec * SAMPLE_RATE).toInt()
+                for (i in startIdx until totalSamples) {
+                    val t = (i - startIdx).toDouble() / SAMPLE_RATE
+                    val attack = (t / 0.004).coerceAtMost(1.0)
+                    val env1 = attack * kotlin.math.exp(-decayRate * t)
+                    val env2 = attack * kotlin.math.exp(-(decayRate * 1.6) * t)
+                    val env3 = attack * kotlin.math.exp(-(decayRate * 2.5) * t)
+                    val sample = 0.72 * sin(2.0 * PI * freq * t) * env1 +
+                        0.22 * sin(2.0 * PI * freq * 2.0 * t) * env2 +
+                        0.06 * sin(2.0 * PI * freq * 3.0 * t) * env3
+                    mix[i] += sample * gain
                 }
-                offset += count
             }
-            return result
+            val fadeSamples = (0.025 * SAMPLE_RATE).toInt().coerceAtLeast(1)
+            for (k in 0 until fadeSamples) {
+                val idx = totalSamples - 1 - k
+                mix[idx] *= k.toDouble() / fadeSamples
+            }
+            val peak = mix.maxOfOrNull { kotlin.math.abs(it) }?.takeIf { it > 0.0 } ?: 1.0
+            val scale = 29500.0 / peak
+            return ShortArray(totalSamples) { i ->
+                (mix[i] * scale).toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+            }
         }
 
         private fun envelope(index: Int, total: Int): Double {

@@ -168,6 +168,12 @@ class BatchAndReminderFeedbackTest {
         }
         assertEquals("Ordinary non-reminder note must not trigger reminder feedback", 1, reminderFeedbackCount)
 
+        // Verify bundled reminder sound asset is present and valid WAV
+        val wavBytes = context.resources.openRawResource(R.raw.reminder_detected).use { it.readBytes() }
+        assertTrue("Bundled reminder sound WAV should be non-empty", wavBytes.size > 44)
+        assertEquals("RIFF", String(wavBytes, 0, 4))
+        assertEquals("WAVE", String(wavBytes, 8, 4))
+
         collectJob.cancel()
     }
 
